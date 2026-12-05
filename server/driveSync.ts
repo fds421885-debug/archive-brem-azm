@@ -244,11 +244,20 @@ async function listFolderChildren(
 
 function decodeHtmlEntities(input: string): string {
   return input
+    .replace(/&#x([0-9a-fA-F]+);/g, (_m, hex) => {
+      const code = parseInt(hex, 16);
+      return Number.isFinite(code) ? String.fromCodePoint(code) : _m;
+    })
+    .replace(/&#(\d+);/g, (_m, dec) => {
+      const code = parseInt(dec, 10);
+      return Number.isFinite(code) ? String.fromCodePoint(code) : _m;
+    })
     .replace(/&amp;/g, '&')
     .replace(/&lt;/g, '<')
     .replace(/&gt;/g, '>')
     .replace(/&quot;/g, '"')
-    .replace(/&#39;/g, "'")
+    .replace(/&#39;|&apos;/g, "'")
+    .replace(/&nbsp;/g, ' ')
     .trim();
 }
 
@@ -270,7 +279,9 @@ function inferMimeFromFileName(name: string): string {
   return 'application/octet-stream';
 }
 
-async function walkPublicEmbeddedFolderFallback(rootFolderId: string): Promise<DriveWalkResult | null> {
+export async function walkPublicEmbeddedFolderFallback(
+  rootFolderId: string
+): Promise<DriveWalkResult | null> {
   const visited = new Set<string>();
   const folders: DriveWalkResult['folders'] = [];
   const files: DriveWalkResult['files'] = [];
@@ -296,23 +307,43 @@ async function walkPublicEmbeddedFolderFallback(rootFolderId: string): Promise<D
     const html = await res.text();
 
     if (current.id === rootFolderId) {
-      const titleMatch = html.match(/<title>([^<]+)<\/title>/i);
+      const titleMatch = html.match(/<title>([\s\S]*?)<\/title>/i);
       if (titleMatch?.[1]) {
-        const cleanedTitle = decodeHtmlEntities(titleMatch[1]).replace(/\s*-\s*Google Drive$/i, '').trim();
-        if (cleanedTitle) rootName = cleanedTitle;
+        const cleanedTitle = decodeHtmlEntities(titleMatch[1].replace(/<[^>]+>/g, ''))
+          .replace(/\s*-\s*Google Drive$/i, '')
+          .trim();
+        if (cleanedTitle && cleanedTitle !== rootFolderId) {
+          rootName = cleanedTitle;
+        }
       }
     }
 
-    const entryRegex =
-      /<div[^>]*class="flip-entry"[^>]*id="entry-([a-zA-Z0-9_-]+)"[^>]*>([\s\S]*?)<\/div>\s*<\/div>/gi;
-    let match: RegExpExecArray | null;
-    while ((match = entryRegex.exec(html)) !== null) {
-      const itemId = match[1];
-      const block = match[2];
+    // Split on each flip-entry start tag so nested </div></div> inside flip-entry-visual-card
+    // never terminates the entry before flip-entry-list-icon and flip-entry-title.
+    const rawBlocks = html.split(/<div[^>]*class="flip-entry"[^>]*id="entry-/i).slice(1);
+    for (const block of rawBlocks) {
+      const idM = block.match(/^([a-zA-Z0-9_-]+)"[^>]*>/);
+      if (!idM) continue;
+      const itemId = idM[1];
+
       const titleM = block.match(/<div[^>]*class="flip-entry-title"[^>]*>([\s\S]*?)<\/div>/i);
-      const itemName = titleM ? decodeHtmlEntities(titleM[1].replace(/<[^>]+>/g, '')) : itemId;
+      const parsedName = titleM ? decodeHtmlEntities(titleM[1].replace(/<[^>]+>/g, '')) : '';
+      const itemName = parsedName || itemId;
+
+      const hrefM = block.match(/<a[^>]*href="([^"]+)"/i);
+      const href = hrefM?.[1] || '';
+      const iconTypeM = block.match(
+        /drive-thirdparty\.googleusercontent\.com\/\d+\/type\/([^"'\s?&]+)/i
+      );
+      const iconMime = iconTypeM?.[1] ? decodeURIComponent(iconTypeM[1]) : '';
+      const altM = block.match(/alt="([^"]*)"/i);
+      const altText = altM?.[1] || '';
+
       const isFolder =
-        /\/drive\/folders\//i.test(block) || /folder/i.test((block.match(/alt="([^"]+)"/i) || [])[1] || '');
+        /\/drive\/folders\//i.test(href) ||
+        /\/folders\//i.test(href) ||
+        iconMime === 'application/vnd.google-apps.folder' ||
+        /^folder$/i.test(altText.trim());
 
       if (isFolder) {
         const subPath = current.displayPath ? `${current.displayPath} / ${itemName}` : itemName;
@@ -323,13 +354,21 @@ async function walkPublicEmbeddedFolderFallback(rootFolderId: string): Promise<D
         });
         queue.push({ id: itemId, displayPath: subPath });
       } else {
+        const detectedMime =
+          iconMime && iconMime !== 'application/octet-stream'
+            ? iconMime
+            : inferMimeFromFileName(itemName);
+        const { effectiveMimeType, effectiveName } = getEffectiveMimeAndName({
+          name: itemName,
+          mimeType: detectedMime,
+        });
         const folderLabel = current.displayPath || rootName;
         files.push({
           driveFileId: itemId,
-          name: itemName,
+          name: effectiveName,
           folderId: current.id,
           folderName: folderLabel,
-          mimeType: inferMimeFromFileName(itemName),
+          mimeType: effectiveMimeType,
           sizeBytes: 0,
           md5Checksum: '',
           modifiedTime: new Date().toISOString(),

@@ -89,6 +89,10 @@ const analysisQueue = new AnalysisQueueManager({
         folderComparison: task.result.folderComparison,
         pageCount: task.result.pageCount,
         pagesRead: task.result.pagesRead,
+        sizeBytes:
+          task.result.sizeBytes && task.result.sizeBytes > 0
+            ? task.result.sizeBytes
+            : existing.sizeBytes,
         analysisStatus: 'completed',
         analysisProgress: 100,
         analysisStage: 'تم الفهم والتلخيص والحفظ بنجاح ✓',
@@ -768,6 +772,10 @@ async function startServer() {
         originalName: string;
         folderId: string;
         folderName: string;
+        mimeType: string;
+        sizeBytes: number;
+        summary: string;
+        classificationReason: string;
       }> = [];
       const filesToAnalyze: Array<{
         fileId: string;
@@ -789,50 +797,103 @@ async function startServer() {
         remoteDriveIds.add(rf.driveFileId);
         const existing = existingByDriveId.get(rf.driveFileId);
 
+        let cachedDiskSize = 0;
+        if (rf.sizeBytes === 0) {
+          try {
+            const cachePath = getDriveBlobCachePath(BLOBS_DIR, rf.driveFileId);
+            if (fs.existsSync(cachePath)) {
+              cachedDiskSize = fs.statSync(cachePath).size;
+            }
+          } catch {
+            // ignore
+          }
+        }
+
         if (existing) {
+          const resolvedSizeBytes = rf.sizeBytes || existing.sizeBytes || cachedDiskSize || 0;
+          const isCorruptedIdName =
+            existing.finalName === rf.driveFileId || existing.originalName === rf.driveFileId;
           const nameChanged =
-            rf.name !== existing.finalName && rf.name !== existing.originalName;
+            isCorruptedIdName ||
+            (rf.name !== existing.finalName && rf.name !== existing.originalName);
           const folderChanged =
             rf.folderId !== existing.folderId || rf.folderName !== existing.folderName;
+          const mimeChanged = Boolean(rf.mimeType && rf.mimeType !== existing.mimeType);
+          const sizeChanged = resolvedSizeBytes > 0 && resolvedSizeBytes !== existing.sizeBytes;
+          const originalChanged = rf.name !== existing.originalName;
           const contentChanged = Boolean(
             rf.md5Checksum && existing.md5Checksum && rf.md5Checksum !== existing.md5Checksum
           );
 
-          if (nameChanged || folderChanged) {
-            renamedFiles.push({
-              id: existing.id,
-              driveFileId: rf.driveFileId,
-              finalName: nameChanged ? rf.name : existing.finalName,
-              originalName: rf.name,
-              folderId: rf.folderId,
-              folderName: rf.folderName,
-            });
-          }
-
+          const nextFinalName = nameChanged ? rf.name : existing.finalName;
           const hasCompleteKnowledge =
             existing.analysisStatus === 'completed' &&
             Boolean(existing.aiSummary) &&
             !isGenericSummary(existing.aiSummary) &&
+            existing.extractedTitle !== rf.driveFileId &&
             !contentChanged;
+
+          const summaryHasStaleId =
+            !existing.summary ||
+            existing.summary.includes(rf.driveFileId) ||
+            (rf.folderId ? existing.summary.includes(rf.folderId) : false);
+          const reasonHasStaleId =
+            !existing.classificationReason ||
+            (rf.folderId ? existing.classificationReason.includes(rf.folderId) : false) ||
+            (folderChanged && existing.classificationReason.startsWith('مستورد تلقائياً من مجلد'));
+
+          const nextSummary = summaryHasStaleId
+            ? hasCompleteKnowledge && existing.aiSummary
+              ? existing.aiSummary
+              : `تمت مزامنة «${nextFinalName}» من Google Drive وجارٍ قراءته وتلخيصه...`
+            : existing.summary;
+          const nextClassificationReason = reasonHasStaleId
+            ? `مستورد تلقائياً من مجلد «${rf.folderName}» في Google Drive.`
+            : existing.classificationReason;
+
+          if (
+            nameChanged ||
+            folderChanged ||
+            mimeChanged ||
+            sizeChanged ||
+            originalChanged ||
+            summaryHasStaleId ||
+            reasonHasStaleId
+          ) {
+            renamedFiles.push({
+              id: existing.id,
+              driveFileId: rf.driveFileId,
+              finalName: nextFinalName,
+              originalName: rf.name,
+              folderId: rf.folderId,
+              folderName: rf.folderName,
+              mimeType: rf.mimeType || existing.mimeType,
+              sizeBytes: resolvedSizeBytes,
+              summary: nextSummary,
+              classificationReason: nextClassificationReason,
+            });
+          }
 
           const updatedRec: SyncedFileRecord = {
             ...existing,
             driveFileId: rf.driveFileId,
             originalName: rf.name,
-            finalName: nameChanged ? rf.name : existing.finalName,
+            finalName: nextFinalName,
             folderId: rf.folderId,
             folderName: rf.folderName,
-            mimeType: rf.mimeType,
-            sizeBytes: rf.sizeBytes || existing.sizeBytes,
+            mimeType: rf.mimeType || existing.mimeType,
+            sizeBytes: resolvedSizeBytes,
             md5Checksum: rf.md5Checksum || existing.md5Checksum,
             driveModifiedTime: rf.modifiedTime,
+            summary: nextSummary,
+            classificationReason: nextClassificationReason,
             analysisStatus: hasCompleteKnowledge ? 'completed' : 'queued',
             analysisProgress: hasCompleteKnowledge ? 100 : 5,
           };
 
           syncedFilesMap.set(updatedRec.id, updatedRec);
 
-          if (nameChanged || folderChanged) {
+          if (nameChanged || folderChanged || isCorruptedIdName) {
             localAiEngine.updateFileMetadataOnly(
               updatedRec.id,
               updatedRec.finalName,
@@ -879,7 +940,7 @@ async function startServer() {
             finalName: rf.name,
             folderId: rf.folderId,
             folderName: rf.folderName,
-            sizeBytes: rf.sizeBytes,
+            sizeBytes: rf.sizeBytes || cachedDiskSize || 0,
             mimeType: rf.mimeType,
             sha256: rf.md5Checksum || rf.driveFileId,
             md5Checksum: rf.md5Checksum,

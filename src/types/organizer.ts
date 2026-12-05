@@ -151,6 +151,7 @@ export interface LiveFileProgressTask {
     pageCount: number;
     pagesRead: number;
     folderComparison: string;
+    sizeBytes?: number;
   };
 }
 
@@ -235,6 +236,10 @@ export interface DriveSyncResponse {
     originalName: string;
     folderId: string;
     folderName: string;
+    mimeType?: string;
+    sizeBytes?: number;
+    summary?: string;
+    classificationReason?: string;
   }>;
   deletedFileIds: string[];
   deletedDriveFileIds: string[];

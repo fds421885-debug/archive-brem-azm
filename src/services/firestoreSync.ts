@@ -374,15 +374,24 @@ export async function updateRepositoryGitHubConfig(
 export async function updateRepositorySyncCursor(
   repoId: string,
   driveChangeToken: string,
-  lastSyncedAt: string
+  lastSyncedAt: string,
+  driveFolderName?: string
 ): Promise<void> {
   const path = `repositories/${repoId}`;
   try {
-    await updateDoc(doc(db, 'repositories', repoId), {
+    const payload: Record<string, unknown> = {
       driveChangeToken: clampStr(driveChangeToken, 256),
       lastSyncedAt: clampStr(lastSyncedAt, 64),
       updatedAt: serverTimestamp(),
-    });
+    };
+    if (
+      driveFolderName &&
+      driveFolderName.trim() &&
+      driveFolderName.trim() !== 'مستودع Google Drive'
+    ) {
+      payload.driveFolderName = clampStr(driveFolderName.trim(), 256);
+    }
+    await updateDoc(doc(db, 'repositories', repoId), payload);
   } catch (err) {
     handleFirestoreError(err, OperationType.UPDATE, path);
   }
@@ -527,6 +536,59 @@ export async function updateFileRenameOrMoveInFirestore(
   }
 }
 
+export async function batchUpdateFileMetadataInFirestore(
+  repoId: string,
+  repairs: Array<{
+    id: string;
+    finalName: string;
+    originalName: string;
+    folderId: string;
+    folderName: string;
+    mimeType?: string;
+    sizeBytes?: number;
+    summary?: string;
+    classificationReason?: string;
+  }>
+): Promise<void> {
+  const uid = auth.currentUser?.uid;
+  if (!uid || repairs.length === 0) return;
+
+  const colPath = `repositories/${repoId}/files`;
+  try {
+    for (let i = 0; i < repairs.length; i += 250) {
+      const slice = repairs.slice(i, i + 250);
+      const batch = writeBatch(db);
+      for (const item of slice) {
+        const safeId = toSafeFirestoreId(item.id);
+        const ref = doc(db, 'repositories', repoId, 'files', safeId);
+        const payload: Record<string, unknown> = {
+          originalName: clampStr(item.originalName || item.finalName, 512) || 'file',
+          finalName: clampStr(item.finalName || item.originalName, 512) || 'file',
+          folderId: clampStr(item.folderId || '', 256),
+          folderName: clampStr(item.folderName || 'ملفات درايف', 256),
+          updatedAt: serverTimestamp(),
+        };
+        if (item.mimeType) {
+          payload.mimeType = clampStr(item.mimeType, 256);
+        }
+        if (typeof item.sizeBytes === 'number' && item.sizeBytes > 0) {
+          payload.sizeBytes = Math.max(0, item.sizeBytes);
+        }
+        if (typeof item.summary === 'string' && item.summary.trim()) {
+          payload.summary = clampStr(item.summary, 4000);
+        }
+        if (typeof item.classificationReason === 'string' && item.classificationReason.trim()) {
+          payload.classificationReason = clampStr(item.classificationReason, 2000);
+        }
+        batch.update(ref, payload);
+      }
+      await batch.commit();
+    }
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, colPath);
+  }
+}
+
 export async function updateFileAnalysisInFirestore(
   repoId: string,
   fileId: string,
@@ -541,6 +603,7 @@ export async function updateFileAnalysisInFirestore(
     folderComparison: string;
     pageCount: number;
     pagesRead: number;
+    sizeBytes?: number;
     analysisStatus: FileAnalysisStatus;
     analysisProgress: number;
     analysisStage: string;
@@ -550,7 +613,7 @@ export async function updateFileAnalysisInFirestore(
   const safeId = toSafeFirestoreId(fileId);
   const path = `repositories/${repoId}/files/${safeId}`;
   try {
-    await updateDoc(doc(db, 'repositories', repoId, 'files', safeId), {
+    const payload: Record<string, unknown> = {
       summary: clampStr(analysis.summary, 4000),
       classificationReason: clampStr(analysis.classificationReason || '', 2000),
       aiSummary: clampStr(analysis.aiSummary, 8000),
@@ -566,7 +629,11 @@ export async function updateFileAnalysisInFirestore(
       analysisStage: clampStr(analysis.analysisStage, 256),
       analysisEngine: analysis.analysisEngine,
       updatedAt: serverTimestamp(),
-    });
+    };
+    if (typeof analysis.sizeBytes === 'number' && analysis.sizeBytes > 0) {
+      payload.sizeBytes = Math.max(0, analysis.sizeBytes);
+    }
+    await updateDoc(doc(db, 'repositories', repoId, 'files', safeId), payload);
   } catch (err) {
     handleFirestoreError(err, OperationType.UPDATE, path);
   }

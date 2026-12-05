@@ -45,6 +45,7 @@ export interface LiveTaskRecord {
     pageCount: number;
     pagesRead: number;
     folderComparison: string;
+    sizeBytes?: number;
   };
 }
 
@@ -635,12 +636,23 @@ export class AnalysisQueueManager {
 
     const saved = this.localAiEngine.getFileKnowledge(payload.fileId);
 
+    let cachedSizeBytes = task?.sizeBytes || fileInput.sizeBytes || 0;
+    if (cachedSizeBytes === 0 && isValidDriveId(payload.driveFileId || fileInput.id)) {
+      try {
+        const p = getDriveBlobCachePath(this.blobsDir, payload.driveFileId || fileInput.id);
+        if (fs.existsSync(p)) cachedSizeBytes = fs.statSync(p).size;
+      } catch {
+        // ignore
+      }
+    }
+
     if (task) {
       task.status = 'completed';
       task.progress = 100;
       task.stage = 'اكتمل الفهم والحفظ في قاعدة البيانات ✓';
       task.pagesRead = payload.pagesRead || 1;
       task.totalPages = payload.pageCount || 1;
+      if (cachedSizeBytes > 0) task.sizeBytes = cachedSizeBytes;
       task.completedAt = Date.now();
       task.updatedAt = Date.now();
       task.result = {
@@ -653,6 +665,7 @@ export class AnalysisQueueManager {
         pageCount: payload.pageCount || 1,
         pagesRead: payload.pagesRead || 1,
         folderComparison: saved?.folderComparison || '',
+        sizeBytes: cachedSizeBytes || undefined,
       };
 
       this.onTaskCompleted?.(task);
@@ -706,6 +719,11 @@ export class AnalysisQueueManager {
         return;
       }
 
+      const actualSizeBytes = fs.statSync(filePath).size;
+      if (actualSizeBytes > 0) {
+        task.sizeBytes = actualSizeBytes;
+      }
+
       task.status = 'analyzing';
       task.progress = 26;
       task.stage = 'جاري قراءة الصفحات وتحليل المحتوى...';
@@ -717,7 +735,7 @@ export class AnalysisQueueManager {
         originalName: task.fileName,
         finalName: task.fileName,
         folderName: task.folderName,
-        sizeBytes: task.sizeBytes,
+        sizeBytes: actualSizeBytes || task.sizeBytes,
         mimeType: task.mimeType,
         sha256: task.sha256 || task.fileId,
         summary: '',
@@ -757,6 +775,7 @@ export class AnalysisQueueManager {
         pageCount: knowledge.pageCount,
         pagesRead: knowledge.pagesRead,
         folderComparison: knowledge.folderComparison,
+        sizeBytes: actualSizeBytes || task.sizeBytes || undefined,
       };
 
       this.onTaskCompleted?.(task);

@@ -40,6 +40,7 @@ import {
 } from './services/firebaseClient';
 import {
   PRIMARY_REPO_ID,
+  batchUpdateFileMetadataInFirestore,
   permanentlyDeleteFileInFirestore,
   recordDeletedDuplicateInFirestore,
   saveLinkedRepositoryInFirestore,
@@ -264,6 +265,8 @@ export default function App() {
     if (!linkedRepo?.id || files.length === 0) return;
     const unanalyzed = files.filter(
       (f) =>
+        f.finalName !== f.driveFileId &&
+        (!f.folderId || f.folderName !== f.folderId) &&
         (f.analysisStatus === 'queued' || !f.aiSummary || f.analysisStatus === 'failed') &&
         !autoEnqueuedRef.current.has(f.id)
     );
@@ -306,6 +309,10 @@ export default function App() {
                     folderComparison: resultData.folderComparison,
                     pageCount: resultData.pageCount,
                     pagesRead: resultData.pagesRead,
+                    sizeBytes:
+                      resultData.sizeBytes && resultData.sizeBytes > 0
+                        ? resultData.sizeBytes
+                        : f.sizeBytes,
                     analysisStatus: 'completed',
                     analysisProgress: 100,
                     analysisStage: 'اكتمل الفهم والحفظ في قاعدة البيانات',
@@ -326,6 +333,7 @@ export default function App() {
               folderComparison: resultData.folderComparison,
               pageCount: resultData.pageCount,
               pagesRead: resultData.pagesRead,
+              sizeBytes: resultData.sizeBytes,
               analysisStatus: 'completed',
               analysisProgress: 100,
               analysisStage: 'اكتمل الفهم والحفظ في قاعدة البيانات',
@@ -450,6 +458,13 @@ export default function App() {
           (f) => !tombstoneSet.has(f.driveFileId)
         );
 
+        const resolvedRepoName =
+          syncRes.repository.driveFolderName &&
+          syncRes.repository.driveFolderName !== 'مستودع Google Drive' &&
+          syncRes.repository.driveFolderName !== rootDriveId
+            ? syncRes.repository.driveFolderName
+            : undefined;
+
         if (auth.currentUser?.emailVerified) {
           await upsertFoldersInFirestore(repoId, syncRes.folders);
           if (filteredUpserts.length > 0) {
@@ -457,13 +472,9 @@ export default function App() {
             await upsertFilesInFirestore(repoId, filteredUpserts, existingSet);
           }
 
-          // Propagate lightweight Drive-side renames/moves without re-summarizing
-          for (const renamed of syncRes.renamedFiles) {
-            await updateFileRenameOrMoveInFirestore(repoId, renamed.id, {
-              finalName: renamed.finalName,
-              folderId: renamed.folderId,
-              folderName: renamed.folderName,
-            }).catch(() => {});
+          // Batch-propagate Drive-side renames, moves, and metadata repairs without re-summarizing
+          if (syncRes.renamedFiles.length > 0) {
+            await batchUpdateFileMetadataInFirestore(repoId, syncRes.renamedFiles).catch(() => {});
           }
 
           // Propagate Drive-side deletions permanently
@@ -481,18 +492,52 @@ export default function App() {
           await updateRepositorySyncCursor(
             repoId,
             syncRes.repository.driveChangeToken || '',
-            syncRes.repository.lastSyncedAt
+            syncRes.repository.lastSyncedAt,
+            resolvedRepoName
           ).catch(() => {});
         } else {
-          // Read-only visitor view: reflect freshly synced public Drive files in UI immediately
+          // Read-only visitor view: reflect freshly synced & repaired Drive files in UI immediately
+          if (resolvedRepoName) {
+            setLinkedRepo((prev) =>
+              prev && prev.id === repoId ? { ...prev, driveFolderName: resolvedRepoName } : prev
+            );
+          }
           if (syncRes.folders.length > 0) {
             setFolderItems(syncRes.folders);
           }
-          if (filteredUpserts.length > 0) {
+          if (
+            filteredUpserts.length > 0 ||
+            syncRes.renamedFiles.length > 0 ||
+            syncRes.deletedFileIds.length > 0
+          ) {
+            const deletedSet = new Set(syncRes.deletedFileIds);
             setFiles((prev) => {
               const byId = new Map(prev.map((f) => [f.id, f]));
+              for (const delId of deletedSet) {
+                byId.delete(delId);
+              }
+              for (const repaired of syncRes.renamedFiles) {
+                const cur = byId.get(repaired.id);
+                if (cur) {
+                  byId.set(repaired.id, {
+                    ...cur,
+                    finalName: repaired.finalName,
+                    originalName: repaired.originalName,
+                    folderId: repaired.folderId,
+                    folderName: repaired.folderName,
+                    mimeType: repaired.mimeType || cur.mimeType,
+                    sizeBytes:
+                      repaired.sizeBytes && repaired.sizeBytes > 0
+                        ? repaired.sizeBytes
+                        : cur.sizeBytes,
+                    summary: repaired.summary || cur.summary,
+                    classificationReason:
+                      repaired.classificationReason || cur.classificationReason,
+                  });
+                }
+              }
               for (const nf of filteredUpserts) {
-                if (!byId.has(nf.id)) byId.set(nf.id, nf);
+                byId.set(nf.id, nf);
               }
               return Array.from(byId.values());
             });
