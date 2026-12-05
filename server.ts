@@ -7,6 +7,8 @@ import multer from 'multer';
 import os from 'os';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import { ensureBlobHydrated } from './server/lfsHydrate.ts';
+import { isGenericSummary, LocalAiKnowledgeEngine } from './server/localAi.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -29,8 +31,35 @@ const WORKSPACE_DIR = path.resolve(__dirname, 'storage');
 const BLOBS_DIR = path.join(WORKSPACE_DIR, 'blobs');
 const LIBRARY_DIR = path.join(WORKSPACE_DIR, 'library');
 const STATE_FILE = path.join(WORKSPACE_DIR, 'state.json');
+const AI_DB_FILE = path.join(WORKSPACE_DIR, 'ai_knowledge_db.json');
 const TMP_UPLOADS_DIR = path.join(WORKSPACE_DIR, 'tmp-uploads');
 const LEGACY_WORKSPACE_DIR = path.join(os.tmpdir(), 'curriculum-organizer-workspace-v1');
+
+const localAiEngine = new LocalAiKnowledgeEngine({
+  dbPath: AI_DB_FILE,
+  blobsDir: BLOBS_DIR,
+  libraryDir: LIBRARY_DIR,
+});
+
+function triggerAiBackgroundSync(force = false): void {
+  void localAiEngine.startBackgroundScan({
+    getFiles: () => loadState().files,
+    onSummaryGenerated: (fileId, newSummary) => {
+      const latest = loadState();
+      const target = latest.files.find((f) => f.id === fileId);
+      if (target && isGenericSummary(target.summary)) {
+        target.summary = newSummary;
+        for (const item of latest.lastBatchReport) {
+          if (item.fileId === fileId && isGenericSummary(item.summary)) {
+            item.summary = newSummary;
+          }
+        }
+        saveState(latest);
+      }
+    },
+    force,
+  });
+}
 
 interface OrganizedFileRecord {
   id: string;
@@ -2104,7 +2133,55 @@ async function startServer() {
 
   app.post('/api/smart-audit', (_req, res) => {
     const { state, audit } = runSmartStorageAudit(loadState());
+    localAiEngine.syncInMemoryIndex(state.files);
+    triggerAiBackgroundSync(false);
     res.json({ workspace: state, audit });
+  });
+
+  app.get('/api/ai/status', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const state = loadState();
+    localAiEngine.syncInMemoryIndex(state.files);
+    res.json(localAiEngine.getStatus(state.files));
+  });
+
+  app.post('/api/ai/sync', (req, res) => {
+    const state = loadState();
+    localAiEngine.syncInMemoryIndex(state.files);
+    const force = Boolean(req.body?.force);
+    triggerAiBackgroundSync(force);
+    res.json(localAiEngine.getStatus(state.files));
+  });
+
+  app.post('/api/ai/ask', (req, res) => {
+    const query = typeof req.body?.query === 'string' ? req.body.query : '';
+    const folderFilter =
+      typeof req.body?.folderFilter === 'string' ? req.body.folderFilter : undefined;
+    const limit =
+      typeof req.body?.limit === 'number' && Number.isFinite(req.body.limit)
+        ? Math.min(20, Math.max(1, req.body.limit))
+        : 8;
+
+    const state = loadState();
+    const result = localAiEngine.query({
+      query,
+      files: state.files,
+      folders: state.folders,
+      folderFilter,
+      limit,
+    });
+    res.json(result);
+  });
+
+  app.get('/api/ai/knowledge/:fileId', (req, res) => {
+    const state = loadState();
+    localAiEngine.syncInMemoryIndex(state.files);
+    const knowledge = localAiEngine.getFileKnowledge(req.params.fileId);
+    if (!knowledge) {
+      res.status(404).json({ error: 'لا توجد بيانات تحليلية لهذا الملف بعد.' });
+      return;
+    }
+    res.json(knowledge);
   });
 
   app.post('/api/folders', (req, res) => {
@@ -2158,6 +2235,8 @@ async function startServer() {
     }
 
     saveState(state);
+    localAiEngine.syncInMemoryIndex(state.files);
+    triggerAiBackgroundSync(false);
     res.json(state);
   });
 
@@ -2177,6 +2256,7 @@ async function startServer() {
       }
     }
     saveState(state);
+    localAiEngine.syncInMemoryIndex(state.files);
     res.json(state);
   });
 
@@ -2317,6 +2397,8 @@ async function startServer() {
         state.lastBatchReport.push(item);
       }
       saveState(state);
+      localAiEngine.syncInMemoryIndex(state.files);
+      triggerAiBackgroundSync(false);
       res.json({ workspace: state, item });
     } catch (error: unknown) {
       console.error('Error in /api/uploads/complete:', error);
@@ -2375,6 +2457,8 @@ async function startServer() {
 
       state.lastBatchReport = batchReport;
       saveState(state);
+      localAiEngine.syncInMemoryIndex(state.files);
+      triggerAiBackgroundSync(false);
       res.json(state);
     } catch (error: unknown) {
       console.error('Error in /api/organize-files:', error);
@@ -2385,10 +2469,12 @@ async function startServer() {
 
   app.post('/api/reset-initial', (_req, res) => {
     const state = seedInitialWorkspace();
+    localAiEngine.syncInMemoryIndex(state.files);
+    triggerAiBackgroundSync(false);
     res.json(state);
   });
 
-  app.get('/api/download/file/:id', (req, res) => {
+  app.get('/api/download/file/:id', async (req, res) => {
     const state = loadState();
     const file = state.files.find((f) => f.id === req.params.id);
     if (!file) {
@@ -2396,8 +2482,15 @@ async function startServer() {
       return;
     }
 
-    const blobPath = getBlobPath(file.sha256);
-    if (!fs.existsSync(blobPath)) {
+    const blobPath = await ensureBlobHydrated({
+      blobsDir: BLOBS_DIR,
+      libraryDir: LIBRARY_DIR,
+      sha256: file.sha256,
+      expectedSizeBytes: file.sizeBytes,
+      folderName: file.folderName,
+      finalName: file.finalName,
+    });
+    if (!blobPath || !fs.existsSync(blobPath)) {
       res.status(404).json({ error: 'تعذر العثور على محتوى الملف المحفوظ.' });
       return;
     }
@@ -2407,7 +2500,7 @@ async function startServer() {
     res.sendFile(blobPath);
   });
 
-  app.get('/api/preview/file/:id', (req, res) => {
+  app.get('/api/preview/file/:id', async (req, res) => {
     const state = loadState();
     const file = state.files.find((f) => f.id === req.params.id);
     if (!file) {
@@ -2415,8 +2508,15 @@ async function startServer() {
       return;
     }
 
-    const blobPath = getBlobPath(file.sha256);
-    if (!fs.existsSync(blobPath)) {
+    const blobPath = await ensureBlobHydrated({
+      blobsDir: BLOBS_DIR,
+      libraryDir: LIBRARY_DIR,
+      sha256: file.sha256,
+      expectedSizeBytes: file.sizeBytes,
+      folderName: file.folderName,
+      finalName: file.finalName,
+    });
+    if (!blobPath || !fs.existsSync(blobPath)) {
       res.status(404).json({ error: 'تعذر العثور على محتوى الملف المحفوظ.' });
       return;
     }
@@ -2443,8 +2543,15 @@ async function startServer() {
         return;
       }
 
-      const blobPath = getBlobPath(file.sha256);
-      if (!fs.existsSync(blobPath)) {
+      const blobPath = await ensureBlobHydrated({
+        blobsDir: BLOBS_DIR,
+        libraryDir: LIBRARY_DIR,
+        sha256: file.sha256,
+        expectedSizeBytes: file.sizeBytes,
+        folderName: file.folderName,
+        finalName: file.finalName,
+      });
+      if (!blobPath || !fs.existsSync(blobPath)) {
         res.status(404).json({ error: 'تعذر العثور على محتوى الملف المحفوظ.' });
         return;
       }
@@ -2487,8 +2594,15 @@ async function startServer() {
       const zip = new JSZip();
 
       for (const f of folderFiles) {
-        const blobPath = getBlobPath(f.sha256);
-        if (fs.existsSync(blobPath)) {
+        const blobPath = await ensureBlobHydrated({
+          blobsDir: BLOBS_DIR,
+          libraryDir: LIBRARY_DIR,
+          sha256: f.sha256,
+          expectedSizeBytes: f.sizeBytes,
+          folderName: f.folderName,
+          finalName: f.finalName,
+        });
+        if (blobPath && fs.existsSync(blobPath)) {
           zip.file(f.finalName, fs.readFileSync(blobPath));
         }
       }
@@ -2518,8 +2632,15 @@ async function startServer() {
       }
 
       for (const f of state.files) {
-        const blobPath = getBlobPath(f.sha256);
-        if (fs.existsSync(blobPath)) {
+        const blobPath = await ensureBlobHydrated({
+          blobsDir: BLOBS_DIR,
+          libraryDir: LIBRARY_DIR,
+          sha256: f.sha256,
+          expectedSizeBytes: f.sizeBytes,
+          folderName: f.folderName,
+          finalName: f.finalName,
+        });
+        if (blobPath && fs.existsSync(blobPath)) {
           zip.file(`${f.folderName}/${f.finalName}`, fs.readFileSync(blobPath));
         }
       }
@@ -2584,6 +2705,10 @@ async function startServer() {
 
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`Server running on http://0.0.0.0:${PORT}`);
+    // Initialize local AI index and begin background verification of up to 50 pages per file
+    const initialState = loadState();
+    localAiEngine.syncInMemoryIndex(initialState.files);
+    triggerAiBackgroundSync(false);
   });
 }
 

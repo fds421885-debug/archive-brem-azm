@@ -1,4 +1,11 @@
-import { BatchReportItem, SmartAuditResponse, WorkspaceSnapshot } from '../types/organizer';
+import {
+  AiFileKnowledge,
+  AiQueryResponse,
+  AiScanStatus,
+  BatchReportItem,
+  SmartAuditResponse,
+  WorkspaceSnapshot,
+} from '../types/organizer';
 
 export interface UploadProgressInfo {
   fileIndex: number;
@@ -227,4 +234,39 @@ export async function runSmartAudit(): Promise<SmartAuditResponse> {
     method: 'POST',
   });
   return handleJsonResponse<SmartAuditResponse>(res);
+}
+
+export async function fetchAiStatus(): Promise<AiScanStatus> {
+  const res = await fetch('/api/ai/status', { cache: 'no-store' });
+  return handleJsonResponse<AiScanStatus>(res);
+}
+
+export async function triggerAiSync(force = false): Promise<AiScanStatus> {
+  const res = await fetch('/api/ai/sync', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ force }),
+  });
+  return handleJsonResponse<AiScanStatus>(res);
+}
+
+export async function askLocalAi(
+  query: string,
+  folderFilter?: string
+): Promise<AiQueryResponse> {
+  const res = await fetch('/api/ai/ask', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      query,
+      folderFilter: folderFilter && folderFilter !== 'ALL' ? folderFilter : undefined,
+      limit: 8,
+    }),
+  });
+  return handleJsonResponse<AiQueryResponse>(res);
+}
+
+export async function fetchFileKnowledge(fileId: string): Promise<AiFileKnowledge> {
+  const res = await fetch(`/api/ai/knowledge/${encodeURIComponent(fileId)}`);
+  return handleJsonResponse<AiFileKnowledge>(res);
 }

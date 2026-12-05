@@ -14,11 +14,12 @@ import {
   ZoomOut,
 } from 'lucide-react';
 import {
+  fetchFileKnowledge,
   fetchFilePreviewText,
   getFileDownloadUrl,
   getFilePreviewUrl,
 } from '../services/organizerApi';
-import { OrganizedFile } from '../types/organizer';
+import { AiFileKnowledge, OrganizedFile } from '../types/organizer';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
 
@@ -315,6 +316,7 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
   const [textError, setTextError] = useState<string | null>(null);
   const [imageFailed, setImageFailed] = useState(false);
   const [showDetails, setShowDetails] = useState(false);
+  const [knowledge, setKnowledge] = useState<AiFileKnowledge | null>(null);
 
   const currentIndex = filesInScope.findIndex((f) => f.id === file.id);
   const hasPrev = currentIndex > 0;
@@ -360,6 +362,19 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
       active = false;
     };
   }, [file.id, isTextOrOffice]);
+
+  useEffect(() => {
+    setKnowledge(null);
+    let active = true;
+    fetchFileKnowledge(file.id)
+      .then((res) => {
+        if (active) setKnowledge(res);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [file.id]);
 
   const previewUrl = getFilePreviewUrl(file.id);
   const downloadUrl = getFileDownloadUrl(file.id);
@@ -468,16 +483,30 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
 
         {/* Collapsible Review Info Strip */}
         {showDetails && (
-          <div className="px-5 py-3 bg-slate-50 border-b border-slate-200 text-xs text-slate-700 flex flex-col md:flex-row md:items-center justify-between gap-4 shrink-0">
-            <div className="space-y-1 flex-1 leading-relaxed">
+          <div className="px-5 py-3 bg-slate-50 border-b border-slate-200 text-xs text-slate-700 flex flex-col md:flex-row md:items-start justify-between gap-4 shrink-0 max-h-56 overflow-y-auto">
+            <div className="space-y-1.5 flex-1 leading-relaxed">
               <div>
                 <span className="font-semibold text-slate-900">ملخص المحتوى: </span>
-                {file.summary}
+                {knowledge?.aiSummary || file.summary}
               </div>
               <div>
                 <span className="font-semibold text-slate-900">سبب التصنيف: </span>
                 {file.classificationReason}
               </div>
+              {knowledge?.folderComparison && (
+                <div>
+                  <span className="font-semibold text-slate-900">مقارنته مع ملفات المجلد: </span>
+                  {knowledge.folderComparison}
+                </div>
+              )}
+              {knowledge && knowledge.keyIdeas.length > 0 && (
+                <div>
+                  <span className="font-semibold text-slate-900">
+                    أبرز الأفكار ({knowledge.pagesRead}/{knowledge.pageCount || knowledge.pagesRead} صفحة):{' '}
+                  </span>
+                  <span>{knowledge.keyIdeas.slice(0, 3).join(' · ')}</span>
+                </div>
+              )}
             </div>
             <div className="flex items-center gap-2 shrink-0">
               <span className="text-slate-600 font-medium">تغيير المجلد:</span>

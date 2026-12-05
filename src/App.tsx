@@ -20,19 +20,29 @@ import {
   X,
 } from 'lucide-react';
 import { FilePreviewModal } from './components/FilePreviewModal';
+import { LocalAiAssistantPanel } from './components/LocalAiAssistantPanel';
 import {
+  askLocalAi,
   createFolder,
   deleteOrganizedFile,
+  fetchAiStatus,
   fetchWorkspace,
   getAllFoldersZipDownloadUrl,
   getFileDownloadUrl,
   getFolderZipDownloadUrl,
   runSmartAudit,
+  triggerAiSync,
   updateOrganizedFile,
   uploadAndOrganizeFiles,
   type UploadProgressInfo,
 } from './services/organizerApi';
-import { OrganizedFile, SmartAuditReport, WorkspaceSnapshot } from './types/organizer';
+import {
+  AiQueryResponse,
+  AiScanStatus,
+  OrganizedFile,
+  SmartAuditReport,
+  WorkspaceSnapshot,
+} from './types/organizer';
 
 type ActiveTab = 'files' | 'report' | 'duplicates';
 
@@ -74,6 +84,12 @@ export default function App() {
   const [isAuditing, setIsAuditing] = useState(false);
   const [auditReport, setAuditReport] = useState<SmartAuditReport | null>(null);
 
+  // Local AI Knowledge Base & Fast Semantic Search state
+  const [aiStatus, setAiStatus] = useState<AiScanStatus | null>(null);
+  const [isQueryingAi, setIsQueryingAi] = useState(false);
+  const [aiQueryResponse, setAiQueryResponse] = useState<AiQueryResponse | null>(null);
+  const [aiError, setAiError] = useState<string | null>(null);
+
   useEffect(() => {
     let mounted = true;
     const syncWorkspace = (initial = false) => {
@@ -96,6 +112,19 @@ export default function App() {
 
     syncWorkspace(true);
 
+    // Automatically walk & verify all files on open so every file has a summary & folder comparison
+    triggerAiSync(false)
+      .then((status) => {
+        if (mounted) setAiStatus(status);
+      })
+      .catch(() => {
+        fetchAiStatus()
+          .then((status) => {
+            if (mounted) setAiStatus(status);
+          })
+          .catch(() => {});
+      });
+
     const handleFocus = () => syncWorkspace(false);
     const handleVisibility = () => {
       if (document.visibilityState === 'visible') syncWorkspace(false);
@@ -115,6 +144,32 @@ export default function App() {
       window.clearInterval(intervalId);
     };
   }, []);
+
+  // Poll AI status while background 50-page indexing is running, then refresh workspace summaries
+  useEffect(() => {
+    if (!aiStatus?.isScanning) return;
+    let active = true;
+    const timer = window.setInterval(() => {
+      fetchAiStatus()
+        .then((status) => {
+          if (!active) return;
+          setAiStatus(status);
+          if (!status.isScanning) {
+            fetchWorkspace()
+              .then((ws) => {
+                if (active) setWorkspace(ws);
+              })
+              .catch(() => {});
+          }
+        })
+        .catch(() => {});
+    }, 2000);
+
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [aiStatus?.isScanning]);
 
   const folderCounts = useMemo(() => {
     const counts = new Map<string, number>();
@@ -184,6 +239,7 @@ export default function App() {
       });
       setWorkspace(updated);
       setPendingFiles([]);
+      fetchAiStatus().then(setAiStatus).catch(() => {});
       if (uploadTargetFolder !== 'AUTO') {
         setSelectedFolder(uploadTargetFolder);
         setActiveTab('files');
@@ -233,6 +289,7 @@ export default function App() {
       const updated = await updateOrganizedFile(fileId, { finalName: trimmed });
       setWorkspace(updated);
       setEditingFileId(null);
+      fetchAiStatus().then(setAiStatus).catch(() => {});
     } catch (err) {
       setErrorMessage(err instanceof Error ? err.message : 'تعذر تعديل اسم الملف.');
     }
@@ -242,6 +299,7 @@ export default function App() {
     try {
       const updated = await updateOrganizedFile(fileId, { folderName: nextFolder });
       setWorkspace(updated);
+      fetchAiStatus().then(setAiStatus).catch(() => {});
     } catch (err) {
       setErrorMessage(err instanceof Error ? err.message : 'تعذر نقل الملف.');
     }
@@ -252,6 +310,7 @@ export default function App() {
       const updated = await deleteOrganizedFile(fileId);
       setWorkspace(updated);
       setConfirmDeleteId(null);
+      fetchAiStatus().then(setAiStatus).catch(() => {});
     } catch (err) {
       setErrorMessage(err instanceof Error ? err.message : 'تعذر حذف الملف.');
     }
@@ -265,10 +324,34 @@ export default function App() {
       const result = await runSmartAudit();
       setWorkspace(result.workspace);
       setAuditReport(result.audit);
+      fetchAiStatus().then(setAiStatus).catch(() => {});
     } catch (err) {
       setErrorMessage(err instanceof Error ? err.message : 'تعذر تنفيذ الفحص الذكي للملفات.');
     } finally {
       setIsAuditing(false);
+    }
+  };
+
+  const handleAskLocalAi = async (query: string, folderFilter: string) => {
+    setIsQueryingAi(true);
+    setAiError(null);
+    try {
+      const res = await askLocalAi(query, folderFilter);
+      setAiQueryResponse(res);
+    } catch (err) {
+      setAiError(err instanceof Error ? err.message : 'تعذر البحث في قاعدة المعرفة المحلية.');
+    } finally {
+      setIsQueryingAi(false);
+    }
+  };
+
+  const handleTriggerAiSync = async (force = false) => {
+    setAiError(null);
+    try {
+      const status = await triggerAiSync(force);
+      setAiStatus(status);
+    } catch (err) {
+      setAiError(err instanceof Error ? err.message : 'تعذر تحديث قاعدة المعرفة المحلية.');
     }
   };
 
@@ -512,6 +595,23 @@ export default function App() {
               </button>
             </div>
           )}
+
+          {/* Local AI Knowledge Base & Fast Descriptive Search */}
+          <LocalAiAssistantPanel
+            folders={workspace?.folders ?? []}
+            aiStatus={aiStatus}
+            isQuerying={isQueryingAi}
+            queryResponse={aiQueryResponse}
+            aiError={aiError}
+            onAsk={handleAskLocalAi}
+            onClearResults={() => setAiQueryResponse(null)}
+            onSyncNow={handleTriggerAiSync}
+            onPreviewFile={(fileId) => setPreviewFileId(fileId)}
+            onOpenFolder={(folderName) => {
+              setSelectedFolder(folderName);
+              setActiveTab('files');
+            }}
+          />
 
           {/* Upload & Full-Review Panel */}
           <section className="bg-white border border-slate-200 rounded-xl p-5">

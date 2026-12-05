@@ -2,7 +2,7 @@ export type FileNamingStatus = 'renamed_after_review' | 'kept_original_name';
 
 export interface OrganizedFile {
   id: string;
-  originalName: string; 
+  originalName: string;
   finalName: string;
   folderName: string;
   sizeBytes: number;
@@ -61,4 +61,69 @@ export interface SmartAuditReport {
 export interface SmartAuditResponse {
   workspace: WorkspaceSnapshot;
   audit: SmartAuditReport;
+}
+
+export interface RelatedSiblingFile {
+  fileId: string;
+  fileName: string;
+  similarity: number;
+  sharedTopics: string[];
+}
+
+export interface AiFileKnowledge {
+  fileId: string;
+  sha256: string;
+  finalName: string;
+  folderName: string;
+  pageCount: number;
+  pagesRead: number;
+  extractedTitle: string;
+  aiSummary: string;
+  keyIdeas: string[];
+  keywords: string[];
+  folderComparison: string;
+  relatedFiles: RelatedSiblingFile[];
+  analyzedAt: string;
+}
+
+export interface AiScanStatus {
+  totalFiles: number;
+  indexedCount: number;
+  deepScannedCount: number;
+  pendingCount: number;
+  isScanning: boolean;
+  currentFileName: string | null;
+  progressPercent: number;
+  lastScanAt: string | null;
+  dbSizeBytes: number;
+}
+
+export interface AiSearchMatch {
+  fileId: string;
+  finalName: string;
+  originalName: string;
+  folderName: string;
+  sizeBytes: number;
+  mimeType: string;
+  score: number;
+  confidence: number;
+  extractedTitle: string;
+  aiSummary: string;
+  keyIdeas: string[];
+  keywords: string[];
+  folderComparison: string;
+  relatedFiles: RelatedSiblingFile[];
+  pagesRead: number;
+  pageCount: number;
+  matchedSnippet: string;
+  matchReason: string;
+}
+
+export interface AiQueryResponse {
+  query: string;
+  detectedFolderHint: string | null;
+  answer: string;
+  durationMs: number;
+  totalIndexed: number;
+  results: AiSearchMatch[];
 }
