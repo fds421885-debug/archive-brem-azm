@@ -650,6 +650,185 @@ export class LocalAiKnowledgeEngine {
     this.saveDbToDisk();
   }
 
+  public removeFileKnowledge(fileId: string, remainingFiles: AiFileRecordInput[]): void {
+    delete this.db.records[fileId];
+    this.indexCache.delete(fileId);
+    this.recomputeFolderComparisons(remainingFiles);
+    this.rebuildInvertedIndex(remainingFiles);
+    this.saveDbToDisk();
+  }
+
+  public updateFileMetadataOnly(
+    fileId: string,
+    finalName: string,
+    folderName: string,
+    allFiles: AiFileRecordInput[]
+  ): void {
+    const rec = this.db.records[fileId];
+    if (rec) {
+      rec.finalName = finalName;
+      rec.folderName = folderName;
+      rec.extractedTitle = rec.extractedTitle || finalName.replace(/\.[^.]+$/, '');
+    }
+    this.recomputeFolderComparisons(allFiles);
+    this.rebuildInvertedIndex(allFiles);
+    this.saveDbToDisk();
+  }
+
+  public syncFromExternalKnowledge(
+    entries: Array<{
+      file: AiFileRecordInput;
+      knowledge?: {
+        aiSummary?: string;
+        extractedTitle?: string;
+        keyIdeas?: string[];
+        keywords?: string[];
+        folderComparison?: string;
+        searchableExcerpt?: string;
+        pageCount?: number;
+        pagesRead?: number;
+        analyzed?: boolean;
+      };
+    }>
+  ): void {
+    const activeIds = new Set<string>();
+    const files: AiFileRecordInput[] = [];
+
+    for (const entry of entries) {
+      const { file, knowledge } = entry;
+      activeIds.add(file.id);
+      files.push(file);
+
+      const existing = this.db.records[file.id];
+      const hasExternal = Boolean(
+        knowledge &&
+          (knowledge.analyzed ||
+            (knowledge.aiSummary && !isGenericSummary(knowledge.aiSummary)) ||
+            (knowledge.searchableExcerpt && knowledge.searchableExcerpt.length > 20))
+      );
+
+      if (hasExternal && knowledge) {
+        this.db.records[file.id] = {
+          fileId: file.id,
+          sha256: file.sha256,
+          finalName: file.finalName,
+          folderName: file.folderName,
+          pageCount: knowledge.pageCount || existing?.pageCount || 0,
+          pagesRead: knowledge.pagesRead || existing?.pagesRead || 0,
+          extractedTitle:
+            knowledge.extractedTitle ||
+            existing?.extractedTitle ||
+            file.finalName.replace(/\.[^.]+$/, ''),
+          aiSummary: knowledge.aiSummary || file.summary || existing?.aiSummary || file.finalName,
+          keyIdeas:
+            knowledge.keyIdeas && knowledge.keyIdeas.length > 0
+              ? knowledge.keyIdeas
+              : existing?.keyIdeas || [],
+          keywords:
+            knowledge.keywords && knowledge.keywords.length > 0
+              ? knowledge.keywords
+              : existing?.keywords ||
+                tokenizeForSearch(`${file.finalName} ${knowledge.aiSummary || ''}`, false).slice(0, 18),
+          folderComparison: knowledge.folderComparison || existing?.folderComparison || '',
+          relatedFiles: existing?.relatedFiles || [],
+          searchableExcerpt:
+            (knowledge.searchableExcerpt && knowledge.searchableExcerpt.length > (existing?.searchableExcerpt?.length || 0))
+              ? knowledge.searchableExcerpt.slice(0, MAX_EXCERPT_CHARS)
+              : existing?.searchableExcerpt || (knowledge.searchableExcerpt || '').slice(0, MAX_EXCERPT_CHARS),
+          analyzedAt: existing?.analyzedAt || new Date().toISOString(),
+          needsDeepScan: false,
+          ocrUsed: existing?.ocrUsed,
+          ocrConfidence: existing?.ocrConfidence,
+        };
+      } else if (existing) {
+        existing.finalName = file.finalName;
+        existing.folderName = file.folderName;
+      }
+    }
+
+    for (const existingId of Object.keys(this.db.records)) {
+      if (!activeIds.has(existingId)) {
+        delete this.db.records[existingId];
+      }
+    }
+
+    this.recomputeFolderComparisons(files);
+    this.rebuildInvertedIndex(files);
+    this.saveDbToDisk();
+  }
+
+  public async analyzeFileAtPath(params: {
+    file: AiFileRecordInput;
+    filePath: string;
+    allFiles: AiFileRecordInput[];
+    onProgress?: (progress: number, stage: string, pagesRead: number, totalPages: number) => void;
+  }): Promise<AiFileKnowledge> {
+    const { file, filePath, allFiles, onProgress } = params;
+    onProgress?.(25, 'جاري قراءة صفحات الملف واستخراج النصوص...', 0, 0);
+
+    // Copy/link into blobsDir by sha256 or file.id so extractUpTo50Pages resolves it immediately
+    const safeBlobPath = path.join(this.blobsDir, file.sha256 || file.id);
+    if (!fs.existsSync(safeBlobPath) && fs.existsSync(filePath)) {
+      fs.mkdirSync(this.blobsDir, { recursive: true });
+      fs.copyFileSync(filePath, safeBlobPath);
+    }
+
+    const extracted = await this.extractUpTo50Pages({
+      ...file,
+      sha256: file.sha256 || file.id,
+    });
+
+    onProgress?.(
+      82,
+      extracted.ocrUsed
+        ? `تم مسح ${extracted.pagesRead} صفحة بالرؤية البصرية OCR، جاري صياغة الملخص...`
+        : `تمت قراءة ${extracted.pagesRead || 1} صفحة، جاري التلخيص والفهرسة...`,
+      extracted.pagesRead,
+      extracted.pageCount
+    );
+
+    const { cleanTitle, keyIdeas, keywords, generatedSummary } = this.extractKeyIdeasAndKeywords({
+      file,
+      extractedTitle: extracted.title,
+      extractedText: extracted.text,
+      firstPagesText: extracted.firstPagesText,
+      existingSummary: file.summary,
+      ocrUsed: extracted.ocrUsed,
+      pageCount: extracted.pageCount,
+      pagesRead: extracted.pagesRead,
+    });
+
+    const pageInfoSuffix =
+      extracted.pageCount > 0 && isGenericSummary(file.summary) && !extracted.ocrUsed
+        ? ` (تمت قراءة ${extracted.pagesRead} من أصل ${extracted.pageCount} صفحة)`
+        : '';
+
+    const finalAiSummary = `${generatedSummary}${pageInfoSuffix}`;
+    const record: AiFileKnowledge = {
+      fileId: file.id,
+      sha256: file.sha256 || file.id,
+      finalName: file.finalName,
+      folderName: file.folderName,
+      pageCount: extracted.pageCount || 1,
+      pagesRead: extracted.pagesRead || 1,
+      extractedTitle: cleanTitle,
+      aiSummary: finalAiSummary,
+      keyIdeas,
+      keywords,
+      folderComparison: '',
+      relatedFiles: [],
+      searchableExcerpt: extracted.text.slice(0, MAX_EXCERPT_CHARS),
+      analyzedAt: new Date().toISOString(),
+      needsDeepScan: false,
+      ocrUsed: extracted.ocrUsed,
+      ocrConfidence: extracted.ocrConfidence,
+    };
+
+    this.saveKnowledgeRecord(record, allFiles);
+    onProgress?.(100, 'اكتمل الفهم والحفظ في قاعدة البيانات', record.pagesRead, record.pageCount);
+    return this.db.records[file.id] || record;
+  }
+
   private async extractUpTo50Pages(file: AiFileRecordInput): Promise<{
     text: string;
     firstPagesText: string;

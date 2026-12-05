@@ -1,0 +1,382 @@
+{
+  "entities": {
+    "Repository": {
+      "title": "Repository",
+      "description": "Linked Google Drive repository configuration persisted across all users.",
+      "type": "object",
+      "properties": {
+        "driveFolderId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+          "description": "Google Drive root folder ID."
+        },
+        "driveFolderName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+          "description": "Display name of the linked Google Drive folder."
+        },
+        "driveFolderUrl": {
+          "type": "string",
+          "maxLength": 512,
+          "description": "Web link to the Google Drive folder."
+        },
+        "isPublic": {
+          "type": "boolean",
+          "description": "Whether the linked repository is open/shared for all users."
+        },
+        "ownerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "UID of the user who linked this repository."
+        },
+        "driveChangeToken": {
+          "type": "string",
+          "maxLength": 256,
+          "description": "Google Drive Changes API startPageToken for incremental 2-way sync."
+        },
+        "githubOwner": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "GitHub repository owner for GitHub Actions book analysis."
+        },
+        "githubRepo": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "GitHub repository name for GitHub Actions book analysis."
+        },
+        "githubWorkflow": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "Workflow filename in .github/workflows."
+        },
+        "lastSyncedAt": {
+          "type": "string",
+          "maxLength": 64,
+          "description": "ISO timestamp of the latest Google Drive sync."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when repository link was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when repository was last updated."
+        }
+      },
+      "required": [
+        "driveFolderId",
+        "driveFolderName",
+        "isPublic",
+        "ownerUid",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "RepoMember": {
+      "title": "RepoMember",
+      "description": "Collaborator membership entry for a linked repository.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "role": {
+          "type": "string",
+          "enum": ["editor", "viewer"]
+        },
+        "addedByUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "role", "addedByUid", "createdAt", "updatedAt"]
+    },
+    "DriveFolder": {
+      "title": "DriveFolder",
+      "description": "Folder synchronized between Google Drive and the organizer workspace.",
+      "type": "object",
+      "properties": {
+        "driveFolderId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "parentDriveId": {
+          "type": "string",
+          "maxLength": 256
+        },
+        "ownerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["driveFolderId", "name", "ownerUid", "createdAt", "updatedAt"]
+    },
+    "DriveFile": {
+      "title": "DriveFile",
+      "description": "File synchronized with Google Drive along with its AI summary and knowledge index.",
+      "type": "object",
+      "properties": {
+        "driveFileId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "originalName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "finalName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "folderId": {
+          "type": "string",
+          "maxLength": 256
+        },
+        "folderName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "mimeType": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "sizeBytes": {
+          "type": "number"
+        },
+        "sha256": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "md5Checksum": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "driveModifiedTime": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "namingStatus": {
+          "type": "string",
+          "enum": ["renamed_after_review", "kept_original_name"]
+        },
+        "summary": {
+          "type": "string",
+          "maxLength": 4000
+        },
+        "classificationReason": {
+          "type": "string",
+          "maxLength": 2000
+        },
+        "aiSummary": {
+          "type": "string",
+          "maxLength": 8000
+        },
+        "extractedTitle": {
+          "type": "string",
+          "maxLength": 512
+        },
+        "searchableExcerpt": {
+          "type": "string",
+          "maxLength": 35000
+        },
+        "keyIdeas": {
+          "type": "array",
+          "description": "Up to 10 extracted key ideas."
+        },
+        "keywords": {
+          "type": "array",
+          "description": "Up to 30 extracted keywords."
+        },
+        "folderComparison": {
+          "type": "string",
+          "maxLength": 4000
+        },
+        "pageCount": {
+          "type": "number"
+        },
+        "pagesRead": {
+          "type": "number"
+        },
+        "analysisStatus": {
+          "type": "string",
+          "enum": ["queued", "downloading", "analyzing", "completed", "failed"]
+        },
+        "analysisProgress": {
+          "type": "number"
+        },
+        "analysisStage": {
+          "type": "string",
+          "maxLength": 256
+        },
+        "analysisEngine": {
+          "type": "string",
+          "enum": ["local", "github_actions"]
+        },
+        "ownerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "driveFileId",
+        "originalName",
+        "finalName",
+        "folderName",
+        "mimeType",
+        "sizeBytes",
+        "namingStatus",
+        "analysisStatus",
+        "analysisProgress",
+        "analysisEngine",
+        "ownerUid",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "DeletedDuplicate": {
+      "title": "DeletedDuplicate",
+      "description": "Audit log of duplicate files removed during organization.",
+      "type": "object",
+      "properties": {
+        "originalName": { "type": "string", "minLength": 1, "maxLength": 512 },
+        "sizeBytes": { "type": "number" },
+        "sha256": { "type": "string", "maxLength": 128 },
+        "matchedFileId": { "type": "string", "minLength": 1, "maxLength": 256 },
+        "matchedFileName": { "type": "string", "minLength": 1, "maxLength": 512 },
+        "matchedFolderName": { "type": "string", "minLength": 1, "maxLength": 256 },
+        "duplicateType": { "type": "string", "enum": ["exact_hash", "content_duplicate"] },
+        "reason": { "type": "string", "minLength": 1, "maxLength": 2000 },
+        "ownerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "originalName",
+        "sizeBytes",
+        "matchedFileId",
+        "matchedFileName",
+        "matchedFolderName",
+        "duplicateType",
+        "reason",
+        "ownerUid",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "DeletedTombstone": {
+      "title": "DeletedTombstone",
+      "description": "Permanent deletion record preventing deleted Drive files from reappearing.",
+      "type": "object",
+      "properties": {
+        "driveFileId": { "type": "string", "minLength": 1, "maxLength": 256 },
+        "finalName": { "type": "string", "minLength": 1, "maxLength": 512 },
+        "ownerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["driveFileId", "finalName", "ownerUid", "createdAt"]
+    },
+    "UserPrivateInfo": {
+      "title": "UserPrivateInfo",
+      "description": "Private user profile metadata isolated from public repository documents.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "maxLength": 320 },
+        "displayName": { "type": "string", "maxLength": 200 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/repositories/{repoId}": {
+      "schema": { "$ref": "#/entities/Repository" },
+      "description": "Linked Google Drive repositories shared across users."
+    },
+    "/repositories/{repoId}/members/{memberUid}": {
+      "schema": { "$ref": "#/entities/RepoMember" },
+      "description": "Collaborator roles for a linked repository."
+    },
+    "/repositories/{repoId}/folders/{folderId}": {
+      "schema": { "$ref": "#/entities/DriveFolder" },
+      "description": "Subfolders inside the linked Google Drive repository."
+    },
+    "/repositories/{repoId}/files/{fileId}": {
+      "schema": { "$ref": "#/entities/DriveFile" },
+      "description": "Files synced from Google Drive with full AI summaries and analysis progress."
+    },
+    "/repositories/{repoId}/deletedDuplicates/{dupId}": {
+      "schema": { "$ref": "#/entities/DeletedDuplicate" },
+      "description": "Duplicate files detected and removed."
+    },
+    "/repositories/{repoId}/deletedTombstones/{tombstoneId}": {
+      "schema": { "$ref": "#/entities/DeletedTombstone" },
+      "description": "Tombstones for permanently deleted Drive files."
+    },
+    "/users/{userId}/private/{docId}": {
+      "schema": { "$ref": "#/entities/UserPrivateInfo" },
+      "description": "Isolated private user profile data."
+    }
+  }
+}

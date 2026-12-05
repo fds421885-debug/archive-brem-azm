@@ -1,18 +1,65 @@
 export type FileNamingStatus = 'renamed_after_review' | 'kept_original_name';
 
+export type FileAnalysisStatus =
+  | 'queued'
+  | 'downloading'
+  | 'analyzing'
+  | 'completed'
+  | 'failed';
+
+export type AnalysisEngineType = 'local' | 'github_actions';
+
 export interface OrganizedFile {
   id: string;
+  driveFileId: string;
   originalName: string;
   finalName: string;
+  folderId: string;
   folderName: string;
   sizeBytes: number;
   mimeType: string;
   sha256: string;
+  md5Checksum?: string;
+  driveModifiedTime?: string;
   namingStatus: FileNamingStatus;
   summary: string;
   classificationReason: string;
+  aiSummary?: string;
+  extractedTitle?: string;
+  searchableExcerpt?: string;
+  keyIdeas?: string[];
+  keywords?: string[];
+  folderComparison?: string;
+  pageCount?: number;
+  pagesRead?: number;
+  analysisStatus: FileAnalysisStatus;
+  analysisProgress: number;
+  analysisStage?: string;
+  analysisEngine: AnalysisEngineType;
   addedAt: string;
   batchId: string;
+  ownerUid?: string;
+}
+
+export interface DriveFolderItem {
+  id: string;
+  driveFolderId: string;
+  name: string;
+  parentDriveId?: string;
+}
+
+export interface LinkedRepositoryConfig {
+  id: string;
+  driveFolderId: string;
+  driveFolderName: string;
+  driveFolderUrl?: string;
+  isPublic: boolean;
+  ownerUid: string;
+  driveChangeToken?: string;
+  githubOwner?: string;
+  githubRepo?: string;
+  githubWorkflow?: string;
+  lastSyncedAt?: string;
 }
 
 export interface DeletedDuplicateEntry {
@@ -29,6 +76,12 @@ export interface DeletedDuplicateEntry {
   batchId: string;
 }
 
+export interface DeletedTombstoneEntry {
+  id: string;
+  driveFileId: string;
+  finalName: string;
+}
+
 export interface BatchReportItem {
   originalName: string;
   status: 'renamed_after_review' | 'kept_original_name' | 'deleted_duplicate';
@@ -43,24 +96,10 @@ export interface BatchReportItem {
 
 export interface WorkspaceSnapshot {
   folders: string[];
+  folderItems: DriveFolderItem[];
   files: OrganizedFile[];
   deletedDuplicates: DeletedDuplicateEntry[];
   lastBatchReport: BatchReportItem[];
-}
-
-export interface SmartAuditReport {
-  verifiedCount: number;
-  repairedCount: number;
-  importedCount: number;
-  cleanedOrphanBlobs: number;
-  missingCount: number;
-  totalFiles: number;
-  scannedAt: string;
-}
-
-export interface SmartAuditResponse {
-  workspace: WorkspaceSnapshot;
-  audit: SmartAuditReport;
 }
 
 export interface RelatedSiblingFile {
@@ -83,7 +122,36 @@ export interface AiFileKnowledge {
   keywords: string[];
   folderComparison: string;
   relatedFiles: RelatedSiblingFile[];
+  searchableExcerpt?: string;
   analyzedAt: string;
+}
+
+export interface LiveFileProgressTask {
+  fileId: string;
+  driveFileId: string;
+  fileName: string;
+  folderName: string;
+  status: FileAnalysisStatus;
+  progress: number;
+  stage: string;
+  pagesRead: number;
+  totalPages: number;
+  engine: AnalysisEngineType;
+  startedAt: number;
+  updatedAt: number;
+  completedAt?: number;
+  errorMessage?: string;
+  result?: {
+    summary: string;
+    aiSummary: string;
+    extractedTitle: string;
+    keyIdeas: string[];
+    keywords: string[];
+    searchableExcerpt: string;
+    pageCount: number;
+    pagesRead: number;
+    folderComparison: string;
+  };
 }
 
 export interface AiScanStatus {
@@ -96,6 +164,19 @@ export interface AiScanStatus {
   progressPercent: number;
   lastScanAt: string | null;
   dbSizeBytes: number;
+  activeTasks: LiveFileProgressTask[];
+  githubConfigured: boolean;
+  githubBatchSize: number;
+  activeWorkflowRuns: GitHubWorkflowRunInfo[];
+}
+
+export interface GitHubWorkflowRunInfo {
+  id: number;
+  status: string;
+  conclusion: string | null;
+  htmlUrl: string;
+  createdAt: string;
+  batchLabel?: string;
 }
 
 export interface AiSearchMatch {
@@ -126,4 +207,36 @@ export interface AiQueryResponse {
   durationMs: number;
   totalIndexed: number;
   results: AiSearchMatch[];
+}
+
+export interface DriveBrowserFolder {
+  id: string;
+  name: string;
+  modifiedTime?: string;
+  shared?: boolean;
+  webViewLink?: string;
+}
+
+export interface DriveSyncResponse {
+  repository: {
+    driveFolderId: string;
+    driveFolderName: string;
+    driveFolderUrl?: string;
+    driveChangeToken?: string;
+    lastSyncedAt: string;
+  };
+  folders: DriveFolderItem[];
+  upsertedFiles: OrganizedFile[];
+  renamedFiles: Array<{
+    id: string;
+    driveFileId: string;
+    finalName: string;
+    originalName: string;
+    folderId: string;
+    folderName: string;
+  }>;
+  deletedFileIds: string[];
+  deletedDriveFileIds: string[];
+  queuedForAnalysis: number;
+  analysisEngine: AnalysisEngineType;
 }

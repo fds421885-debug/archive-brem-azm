@@ -1,9 +1,11 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { User } from 'firebase/auth';
 import {
   Archive,
   ArrowRight,
   Check,
   ChevronDown,
+  Cloud,
   Download,
   Eye,
   FileText,
@@ -11,37 +13,71 @@ import {
   FolderOpen,
   FolderPlus,
   FolderUp,
+  Globe,
+  Link2,
   Loader2,
+  LogOut,
   Pencil,
+  RefreshCw,
   Search,
-  ShieldCheck,
+  Settings,
   Trash2,
   Upload,
   X,
 } from 'lucide-react';
+import { ConfirmActionModal } from './components/ConfirmActionModal';
+import { DriveConnectModal, GoogleSignInButton } from './components/DriveConnectModal';
 import { FilePreviewModal } from './components/FilePreviewModal';
+import { LiveSyncNotificationBar } from './components/LiveSyncNotificationBar';
 import { LocalAiAssistantPanel } from './components/LocalAiAssistantPanel';
 import {
+  getCachedDriveAccessToken,
+  initFirebaseAuth,
+  signInWithGoogleDrive,
+  signOutFirebase,
+} from './services/firebaseClient';
+import {
+  PRIMARY_REPO_ID,
+  permanentlyDeleteFileInFirestore,
+  recordDeletedDuplicateInFirestore,
+  saveLinkedRepositoryInFirestore,
+  subscribeToPrimaryRepository,
+  subscribeToRepositoryWorkspace,
+  syncPrivateUserProfile,
+  updateFileAnalysisInFirestore,
+  updateFileRenameOrMoveInFirestore,
+  updateRepositoryGitHubConfig,
+  updateRepositorySyncCursor,
+  upsertFilesInFirestore,
+  upsertFoldersInFirestore,
+} from './services/firestoreSync';
+import {
   askLocalAi,
-  createFolder,
-  deleteOrganizedFile,
-  fetchAiStatus,
-  fetchWorkspace,
-  getAllFoldersZipDownloadUrl,
-  getFileDownloadUrl,
-  getFolderZipDownloadUrl,
-  runSmartAudit,
-  triggerAiSync,
-  updateOrganizedFile,
-  uploadAndOrganizeFiles,
+  createDriveFolderApi,
+  deleteDriveFileApi,
+  enqueueAnalysisFiles,
+  fetchAnalysisStatus,
+  fetchGitHubConfig,
+  type GitHubConfigPublicInfo,
+  renameOrMoveDriveFileApi,
+  saveGitHubConfig,
+  syncDriveWorkspaceApi,
+  syncKnowledgeRecordsToServer,
+  triggerAuthenticatedFileDownload,
+  triggerZipArchiveDownload,
+  uploadSingleFileToDriveChunked,
   type UploadProgressInfo,
 } from './services/organizerApi';
-import {
+import type {
   AiQueryResponse,
   AiScanStatus,
+  BatchReportItem,
+  DeletedDuplicateEntry,
+  DeletedTombstoneEntry,
+  DriveFolderItem,
+  LinkedRepositoryConfig,
+  LiveFileProgressTask,
   OrganizedFile,
-  SmartAuditReport,
-  WorkspaceSnapshot,
 } from './types/organizer';
 
 type ActiveTab = 'files' | 'report' | 'duplicates';
@@ -54,12 +90,31 @@ function formatBytes(bytes: number): string {
 }
 
 export default function App() {
-  const [workspace, setWorkspace] = useState<WorkspaceSnapshot | null>(null);
-  const [isLoading, setIsLoading] = useState(true);
-  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  // Firebase Auth & In-Memory Google Drive OAuth token
+  const [user, setUser] = useState<User | null>(null);
+  const [driveToken, setDriveToken] = useState<string | null>(null);
+  const [authReady, setAuthReady] = useState(false);
+
+  // Firestore Linked Repository & Live Workspace State (zero static seed)
+  const [linkedRepo, setLinkedRepo] = useState<LinkedRepositoryConfig | null>(null);
+  const [repoLoading, setRepoLoading] = useState(true);
+  const [folderItems, setFolderItems] = useState<DriveFolderItem[]>([]);
+  const [files, setFiles] = useState<OrganizedFile[]>([]);
+  const [deletedDuplicates, setDeletedDuplicates] = useState<DeletedDuplicateEntry[]>([]);
+  const [tombstones, setTombstones] = useState<DeletedTombstoneEntry[]>([]);
+  const [lastBatchReport, setLastBatchReport] = useState<BatchReportItem[]>([]);
+
+  // Navigation & Filtering
   const [activeTab, setActiveTab] = useState<ActiveTab>('files');
   const [selectedFolder, setSelectedFolder] = useState<string | 'ALL'>('ALL');
   const [searchQuery, setSearchQuery] = useState('');
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+
+  // Drive Sync & Modals
+  const [isSyncingDrive, setIsSyncingDrive] = useState(false);
+  const [syncStatusText, setSyncStatusText] = useState<string | null>(null);
+  const [driveModalOpen, setDriveModalOpen] = useState(false);
+  const [githubInfo, setGithubInfo] = useState<GitHubConfigPublicInfo | null>(null);
 
   // Upload state
   const [pendingFiles, setPendingFiles] = useState<File[]>([]);
@@ -70,146 +125,457 @@ export default function App() {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const folderInputRef = useRef<HTMLInputElement | null>(null);
 
-  // Add folder & mobile drawer state
+  // Folder creation & mobile drawer
   const [newFolderName, setNewFolderName] = useState('');
   const [isAddingFolder, setIsAddingFolder] = useState(false);
   const [showNewFolderInput, setShowNewFolderInput] = useState(false);
   const [mobileFoldersOpen, setMobileFoldersOpen] = useState(false);
 
-  // Inline edit / delete / preview state
+  // Edit / Delete / Preview state
   const [editingFileId, setEditingFileId] = useState<string | null>(null);
   const [editingNameValue, setEditingNameValue] = useState('');
-  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [deleteTargetFile, setDeleteTargetFile] = useState<OrganizedFile | null>(null);
+  const [isDeletingFile, setIsDeletingFile] = useState(false);
   const [expandedSummaryId, setExpandedSummaryId] = useState<string | null>(null);
   const [previewFileId, setPreviewFileId] = useState<string | null>(null);
-  const [isAuditing, setIsAuditing] = useState(false);
-  const [auditReport, setAuditReport] = useState<SmartAuditReport | null>(null);
+  const [downloadingZip, setDownloadingZip] = useState(false);
 
-  // Local AI Knowledge Base & Fast Semantic Search state
+  // AI Knowledge Base & Live Animated Progress Tasks
   const [aiStatus, setAiStatus] = useState<AiScanStatus | null>(null);
+  const [visibleTasks, setVisibleTasks] = useState<LiveFileProgressTask[]>([]);
   const [isQueryingAi, setIsQueryingAi] = useState(false);
   const [aiQueryResponse, setAiQueryResponse] = useState<AiQueryResponse | null>(null);
   const [aiError, setAiError] = useState<string | null>(null);
 
+  // Coordination refs
+  const filesRef = useRef<OrganizedFile[]>([]);
+  const folderItemsRef = useRef<DriveFolderItem[]>([]);
+  const tombstonesRef = useRef<DeletedTombstoneEntry[]>([]);
+  const linkedRepoRef = useRef<LinkedRepositoryConfig | null>(null);
+  const driveTokenRef = useRef<string | null>(null);
+  const persistedCompletionsRef = useRef<Set<string>>(new Set());
+  const dismissedTasksRef = useRef<Set<string>>(new Set());
+  const removalTimersRef = useRef<Map<string, number>>(new Map());
+  const autoEnqueuedRef = useRef<Set<string>>(new Set());
+  const syncingLockRef = useRef(false);
+
   useEffect(() => {
-    let mounted = true;
-    const syncWorkspace = (initial = false) => {
-      fetchWorkspace()
-        .then((data) => {
-          if (mounted) {
-            setWorkspace(data);
-            setErrorMessage(null);
-          }
-        })
-        .catch((err) => {
-          if (mounted && initial) {
-            setErrorMessage(err instanceof Error ? err.message : 'تعذر تحميل مساحة العمل.');
-          }
-        })
-        .finally(() => {
-          if (mounted && initial) setIsLoading(false);
-        });
-    };
+    filesRef.current = files;
+  }, [files]);
 
-    syncWorkspace(true);
+  useEffect(() => {
+    folderItemsRef.current = folderItems;
+  }, [folderItems]);
 
-    // Automatically walk & verify all files on open so every file has a summary & folder comparison
-    triggerAiSync(false)
-      .then((status) => {
-        if (mounted) setAiStatus(status);
-      })
-      .catch(() => {
-        fetchAiStatus()
-          .then((status) => {
-            if (mounted) setAiStatus(status);
-          })
-          .catch(() => {});
-      });
+  useEffect(() => {
+    tombstonesRef.current = tombstones;
+  }, [tombstones]);
 
-    const handleFocus = () => syncWorkspace(false);
-    const handleVisibility = () => {
-      if (document.visibilityState === 'visible') syncWorkspace(false);
-    };
-    window.addEventListener('focus', handleFocus);
-    document.addEventListener('visibilitychange', handleVisibility);
-    const intervalId = window.setInterval(() => {
-      if (document.visibilityState === 'visible') {
-        syncWorkspace(false);
+  useEffect(() => {
+    linkedRepoRef.current = linkedRepo;
+  }, [linkedRepo]);
+
+  useEffect(() => {
+    driveTokenRef.current = driveToken;
+  }, [driveToken]);
+
+  // 1. Initialize Firebase Auth + GitHub Config lookup
+  useEffect(() => {
+    fetchGitHubConfig().then(setGithubInfo).catch(() => {});
+    const unsub = initFirebaseAuth((firebaseUser, token) => {
+      setUser(firebaseUser);
+      setDriveToken(token || getCachedDriveAccessToken());
+      setAuthReady(true);
+      if (firebaseUser && firebaseUser.emailVerified) {
+        void syncPrivateUserProfile(firebaseUser).catch(() => {});
       }
-    }, 10000);
-
-    return () => {
-      mounted = false;
-      window.removeEventListener('focus', handleFocus);
-      document.removeEventListener('visibilitychange', handleVisibility);
-      window.clearInterval(intervalId);
-    };
+    });
+    return () => unsub();
   }, []);
 
-  // Poll AI status while background 50-page indexing is running, then refresh workspace summaries
+  // 2. Subscribe to Primary Repository (persisted forever in Firestore)
   useEffect(() => {
-    if (!aiStatus?.isScanning) return;
-    let active = true;
-    const timer = window.setInterval(() => {
-      fetchAiStatus()
-        .then((status) => {
-          if (!active) return;
-          setAiStatus(status);
-          if (!status.isScanning) {
-            fetchWorkspace()
-              .then((ws) => {
-                if (active) setWorkspace(ws);
-              })
-              .catch(() => {});
+    if (!authReady) return;
+    setRepoLoading(true);
+    const unsub = subscribeToPrimaryRepository(user?.uid ?? null, (repo) => {
+      setLinkedRepo(repo);
+      setRepoLoading(false);
+    });
+    return () => unsub();
+  }, [authReady, user?.uid]);
+
+  // 3. Subscribe to Repository Folders, Files, Duplicates, and Tombstones in Real Time
+  useEffect(() => {
+    if (!linkedRepo?.id) {
+      setFolderItems([]);
+      setFiles([]);
+      setDeletedDuplicates([]);
+      setTombstones([]);
+      return;
+    }
+
+    const unsub = subscribeToRepositoryWorkspace(linkedRepo.id, {
+      onFolders: (nextFolders) => setFolderItems(nextFolders),
+      onFiles: (nextFiles) => setFiles(nextFiles),
+      onDuplicates: (nextDups) => setDeletedDuplicates(nextDups),
+      onTombstones: (nextTombs) => setTombstones(nextTombs),
+    });
+    return () => unsub();
+  }, [linkedRepo?.id]);
+
+  // 4. Hydrate Local AI Knowledge Engine whenever Firestore files change
+  const knowledgeSyncKey = useMemo(
+    () =>
+      files
+        .map((f) => `${f.id}:${f.finalName}:${f.folderName}:${f.analysisStatus}:${(f.aiSummary || '').length}`)
+        .join('|'),
+    [files]
+  );
+
+  useEffect(() => {
+    if (!linkedRepo?.id) return;
+    syncKnowledgeRecordsToServer(filesRef.current)
+      .then((status) => setAiStatus(status))
+      .catch(() => {});
+  }, [linkedRepo?.id, knowledgeSyncKey]);
+
+  // Auto-enqueue any unanalyzed files present in Firestore (e.g. from another user's sync or fresh reload)
+  useEffect(() => {
+    if (!linkedRepo?.id || files.length === 0) return;
+    const unanalyzed = files.filter(
+      (f) =>
+        (f.analysisStatus === 'queued' || !f.aiSummary || f.analysisStatus === 'failed') &&
+        !autoEnqueuedRef.current.has(f.id)
+    );
+    if (unanalyzed.length === 0) return;
+    // Only auto-start if we either have Drive token OR repo is public (so backend can fetch public Drive links)
+    if (!driveToken && !linkedRepo.isPublic) return;
+
+    for (const f of unanalyzed) {
+      autoEnqueuedRef.current.add(f.id);
+    }
+    enqueueAnalysisFiles(unanalyzed, true)
+      .then((res) => setAiStatus(res.status))
+      .catch(() => {});
+  }, [linkedRepo?.id, linkedRepo?.isPublic, files, driveToken]);
+
+  // 5. Merge Live Analysis Tasks + Persist Finished Summaries to Firestore + Schedule Exit Animation
+  const syncTasksFromStatus = useCallback((status: AiScanStatus) => {
+    setAiStatus(status);
+    const repo = linkedRepoRef.current;
+
+    for (const task of status.activeTasks || []) {
+      if (task.status === 'completed' && task.result) {
+        const completionKey = `${task.fileId}:${task.completedAt || task.updatedAt}`;
+        if (!persistedCompletionsRef.current.has(completionKey)) {
+          persistedCompletionsRef.current.add(completionKey);
+          if (repo?.id) {
+            void updateFileAnalysisInFirestore(repo.id, task.fileId, {
+              summary: task.result.summary,
+              aiSummary: task.result.aiSummary,
+              extractedTitle: task.result.extractedTitle,
+              searchableExcerpt: task.result.searchableExcerpt,
+              keyIdeas: task.result.keyIdeas,
+              keywords: task.result.keywords,
+              folderComparison: task.result.folderComparison,
+              pageCount: task.result.pageCount,
+              pagesRead: task.result.pagesRead,
+              analysisStatus: 'completed',
+              analysisProgress: 100,
+              analysisStage: 'اكتمل الفهم والحفظ في قاعدة البيانات',
+              analysisEngine: task.engine,
+            }).catch((err) => console.warn('Could not persist analysis to Firestore:', err));
           }
+        }
+
+        // Keep completed checkmark visible for 1.8s, then remove so AnimatePresence glides it away
+        if (!removalTimersRef.current.has(task.fileId)) {
+          const timerId = window.setTimeout(() => {
+            dismissedTasksRef.current.add(task.fileId);
+            setVisibleTasks((prev) => prev.filter((t) => t.fileId !== task.fileId));
+            removalTimersRef.current.delete(task.fileId);
+          }, 1800);
+          removalTimersRef.current.set(task.fileId, timerId);
+        }
+      } else if (task.status === 'queued' || task.status === 'downloading' || task.status === 'analyzing') {
+        dismissedTasksRef.current.delete(task.fileId);
+        const existingTimer = removalTimersRef.current.get(task.fileId);
+        if (existingTimer) {
+          window.clearTimeout(existingTimer);
+          removalTimersRef.current.delete(task.fileId);
+        }
+      }
+    }
+
+    setVisibleTasks((prev) => {
+      const nextById = new Map<string, LiveFileProgressTask>();
+      for (const oldTask of prev) {
+        if (!dismissedTasksRef.current.has(oldTask.fileId)) {
+          nextById.set(oldTask.fileId, oldTask);
+        }
+      }
+      for (const incoming of status.activeTasks || []) {
+        if (!dismissedTasksRef.current.has(incoming.fileId)) {
+          nextById.set(incoming.fileId, incoming);
+        }
+      }
+      return Array.from(nextById.values()).sort((a, b) => a.startedAt - b.startedAt);
+    });
+  }, []);
+
+  const hasActiveTasks = useMemo(
+    () =>
+      Boolean(aiStatus?.isScanning) ||
+      visibleTasks.some(
+        (t) => t.status === 'queued' || t.status === 'downloading' || t.status === 'analyzing'
+      ),
+    [aiStatus?.isScanning, visibleTasks]
+  );
+
+  // Poll /api/analysis/status rapidly while files are downloading/reading/summarizing
+  useEffect(() => {
+    if (!linkedRepo?.id) return;
+    let active = true;
+    const poll = () => {
+      fetchAnalysisStatus()
+        .then((st) => {
+          if (active) syncTasksFromStatus(st);
         })
         .catch(() => {});
-    }, 2000);
+    };
 
+    if (!hasActiveTasks) {
+      return;
+    }
+
+    poll();
+    const timer = window.setInterval(poll, 1300);
     return () => {
       active = false;
       window.clearInterval(timer);
     };
-  }, [aiStatus?.isScanning]);
+  }, [linkedRepo?.id, hasActiveTasks, syncTasksFromStatus]);
+
+  // 6. Two-Way Google Drive Sync Function
+  const runTwoWayDriveSync = useCallback(
+    async (
+      targetRepoId?: string,
+      targetDriveFolderId?: string,
+      previousToken?: string,
+      quiet = false
+    ) => {
+      const repoId = targetRepoId || linkedRepoRef.current?.id;
+      const rootDriveId = targetDriveFolderId || linkedRepoRef.current?.driveFolderId;
+      const activeToken = driveTokenRef.current || getCachedDriveAccessToken();
+      if (!repoId || !rootDriveId || !activeToken || syncingLockRef.current) return;
+
+      syncingLockRef.current = true;
+      if (!quiet) {
+        setIsSyncingDrive(true);
+        setSyncStatusText('جاري فحص التغييرات والمزامنة مع Google Drive...');
+      }
+
+      try {
+        const syncRes = await syncDriveWorkspaceApi({
+          rootFolderId: rootDriveId,
+          previousChangeToken:
+            previousToken ?? linkedRepoRef.current?.driveChangeToken ?? '',
+          existingFiles: filesRef.current,
+          tombstones: tombstonesRef.current,
+          preferGitHubActions: true,
+        });
+
+        // Respect permanent deletion tombstones (also clean on Drive if re-discovered)
+        const tombstoneSet = new Set(tombstonesRef.current.map((t) => t.driveFileId));
+        const filteredUpserts = syncRes.upsertedFiles.filter(
+          (f) => !tombstoneSet.has(f.driveFileId)
+        );
+
+        await upsertFoldersInFirestore(repoId, syncRes.folders);
+        if (filteredUpserts.length > 0) {
+          const existingSet = new Set(filesRef.current.map((f) => f.id));
+          await upsertFilesInFirestore(repoId, filteredUpserts, existingSet);
+        }
+
+        // Propagate lightweight Drive-side renames/moves without re-summarizing
+        for (const renamed of syncRes.renamedFiles) {
+          await updateFileRenameOrMoveInFirestore(repoId, renamed.id, {
+            finalName: renamed.finalName,
+            folderId: renamed.folderId,
+            folderName: renamed.folderName,
+          }).catch(() => {});
+        }
+
+        // Propagate Drive-side deletions permanently
+        for (let i = 0; i < syncRes.deletedFileIds.length; i++) {
+          const delId = syncRes.deletedFileIds[i];
+          const delDriveId = syncRes.deletedDriveFileIds[i] || delId;
+          await permanentlyDeleteFileInFirestore(
+            repoId,
+            delId,
+            delDriveId,
+            'deleted-on-drive'
+          ).catch(() => {});
+        }
+
+        await updateRepositorySyncCursor(
+          repoId,
+          syncRes.repository.driveChangeToken || '',
+          syncRes.repository.lastSyncedAt
+        ).catch(() => {});
+
+        const status = await fetchAnalysisStatus();
+        syncTasksFromStatus(status);
+        setErrorMessage(null);
+      } catch (err) {
+        if (!quiet) {
+          setErrorMessage(
+            err instanceof Error ? err.message : 'تعذر إكمال المزامنة مع Google Drive.'
+          );
+        }
+      } finally {
+        syncingLockRef.current = false;
+        setIsSyncingDrive(false);
+        setSyncStatusText(null);
+      }
+    },
+    [syncTasksFromStatus]
+  );
+
+  // Auto two-way Drive sync on sign-in + every 30s while tab is visible
+  const didInitialAutoSyncRef = useRef<string>('');
+  useEffect(() => {
+    if (!linkedRepo?.id || !linkedRepo.driveFolderId || !driveToken) return;
+    const syncKey = `${linkedRepo.id}:${driveToken.slice(0, 16)}`;
+    if (didInitialAutoSyncRef.current !== syncKey) {
+      didInitialAutoSyncRef.current = syncKey;
+      void runTwoWayDriveSync(
+        linkedRepo.id,
+        linkedRepo.driveFolderId,
+        linkedRepo.driveChangeToken,
+        false
+      );
+    }
+
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void runTwoWayDriveSync(
+          linkedRepo.id,
+          linkedRepo.driveFolderId,
+          linkedRepo.driveChangeToken,
+          true
+        );
+      }
+    }, 30000);
+
+    return () => window.clearInterval(timer);
+  }, [linkedRepo?.id, linkedRepo?.driveFolderId, linkedRepo?.driveChangeToken, driveToken, runTwoWayDriveSync]);
+
+  // Derived folder names and counts
+  const folderNames = useMemo(() => {
+    const names = new Set<string>();
+    for (const fi of folderItems) {
+      if (fi.name) names.add(fi.name);
+    }
+    for (const f of files) {
+      if (f.folderName) names.add(f.folderName);
+    }
+    return Array.from(names).sort((a, b) => a.localeCompare(b, 'ar'));
+  }, [folderItems, files]);
 
   const folderCounts = useMemo(() => {
     const counts = new Map<string, number>();
-    if (!workspace) return counts;
-    for (const folder of workspace.folders) {
-      counts.set(folder, 0);
-    }
-    for (const file of workspace.files) {
-      counts.set(file.folderName, (counts.get(file.folderName) ?? 0) + 1);
+    for (const name of folderNames) counts.set(name, 0);
+    for (const f of files) {
+      counts.set(f.folderName, (counts.get(f.folderName) ?? 0) + 1);
     }
     return counts;
-  }, [workspace]);
+  }, [folderNames, files]);
 
   const filteredFiles = useMemo(() => {
-    if (!workspace) return [];
     const q = searchQuery.trim().toLowerCase();
-    return workspace.files.filter((file) => {
-      if (selectedFolder !== 'ALL' && file.folderName !== selectedFolder) {
-        return false;
-      }
+    return files.filter((file) => {
+      if (selectedFolder !== 'ALL' && file.folderName !== selectedFolder) return false;
       if (!q) return true;
       return (
         file.finalName.toLowerCase().includes(q) ||
         file.originalName.toLowerCase().includes(q) ||
         file.folderName.toLowerCase().includes(q) ||
-        file.summary.toLowerCase().includes(q)
+        (file.aiSummary || file.summary).toLowerCase().includes(q)
       );
     });
-  }, [workspace, selectedFolder, searchQuery]);
+  }, [files, selectedFolder, searchQuery]);
 
   const renamedCount = useMemo(
-    () => workspace?.files.filter((f) => f.namingStatus === 'renamed_after_review').length ?? 0,
-    [workspace]
+    () => files.filter((f) => f.namingStatus === 'renamed_after_review').length,
+    [files]
   );
 
   const previewFile = useMemo(
-    () => workspace?.files.find((f) => f.id === previewFileId) ?? null,
-    [workspace, previewFileId]
+    () => files.find((f) => f.id === previewFileId) ?? null,
+    [files, previewFileId]
   );
+
+  // Handlers
+  const handleGoogleSignIn = async () => {
+    setErrorMessage(null);
+    const { user: signedUser, accessToken } = await signInWithGoogleDrive();
+    setUser(signedUser);
+    setDriveToken(accessToken);
+    if (signedUser.emailVerified) {
+      await syncPrivateUserProfile(signedUser).catch(() => {});
+    }
+  };
+
+  const handleLinkDriveFolder = async (params: {
+    folderId: string;
+    folderName: string;
+    folderUrl?: string;
+    isPublic: boolean;
+    githubConfig?: { owner: string; repo: string; workflow: string; token?: string };
+  }) => {
+    const repoId = await saveLinkedRepositoryInFirestore({
+      repoId: PRIMARY_REPO_ID,
+      driveFolderId: params.folderId,
+      driveFolderName: params.folderName,
+      driveFolderUrl: params.folderUrl,
+      isPublic: params.isPublic,
+      githubOwner: params.githubConfig?.owner,
+      githubRepo: params.githubConfig?.repo,
+      githubWorkflow: params.githubConfig?.workflow,
+    });
+
+    if (params.githubConfig?.owner && params.githubConfig?.repo) {
+      const gh = await saveGitHubConfig({
+        owner: params.githubConfig.owner,
+        repo: params.githubConfig.repo,
+        workflow: params.githubConfig.workflow,
+        token: params.githubConfig.token,
+        publicAppUrl: window.location.origin,
+      }).catch(() => null);
+      if (gh) setGithubInfo(gh);
+    }
+
+    await runTwoWayDriveSync(repoId, params.folderId, '', false);
+  };
+
+  const handleSaveGitHubOnly = async (config: {
+    owner: string;
+    repo: string;
+    workflow: string;
+    token?: string;
+    publicAppUrl?: string;
+  }) => {
+    const updated = await saveGitHubConfig(config);
+    setGithubInfo(updated);
+    if (linkedRepo?.id) {
+      await updateRepositoryGitHubConfig(linkedRepo.id, {
+        githubOwner: updated.owner,
+        githubRepo: updated.repo,
+        githubWorkflow: updated.workflow,
+      }).catch(() => {});
+    }
+  };
 
   const handleFilesSelected = (incoming: FileList | File[]) => {
     const list = Array.from(incoming).filter(
@@ -220,27 +586,57 @@ export default function App() {
     setErrorMessage(null);
   };
 
-  const handleRemovePending = (index: number) => {
-    setPendingFiles((prev) => prev.filter((_, idx) => idx !== index));
-  };
-
   const handleProcessUpload = async () => {
     if (pendingFiles.length === 0 || isProcessingBatch) return;
+    if (!linkedRepo) {
+      setDriveModalOpen(true);
+      return;
+    }
+    if (!driveToken) {
+      setErrorMessage('يرجى تسجيل الدخول بحساب Google لمنح صلاحية الرفع المباشر إلى Google Drive.');
+      setDriveModalOpen(true);
+      return;
+    }
+
     setIsProcessingBatch(true);
     setUploadProgress(null);
     setErrorMessage(null);
+
+    const batchItems: BatchReportItem[] = [];
     let completedCount = 0;
+
     try {
-      const updated = await uploadAndOrganizeFiles(pendingFiles, uploadTargetFolder, {
-        onProgress: (info) => setUploadProgress(info),
-        onFileComplete: (partialWorkspace, completedIdx) => {
-          completedCount = completedIdx + 1;
-          setWorkspace(partialWorkspace);
-        },
-      });
-      setWorkspace(updated);
+      for (let i = 0; i < pendingFiles.length; i++) {
+        const res = await uploadSingleFileToDriveChunked(pendingFiles[i], {
+          fileIndex: i,
+          totalFiles: pendingFiles.length,
+          rootFolderId: linkedRepo.driveFolderId,
+          targetFolder: uploadTargetFolder,
+          knownFolders: folderItemsRef.current,
+          existingFiles: filesRef.current,
+          preferGitHubActions: true,
+          onProgress: (info) => setUploadProgress(info),
+        });
+
+        batchItems.push(res.item);
+
+        if (res.createdFolder) {
+          await upsertFoldersInFirestore(linkedRepo.id, [res.createdFolder]);
+        }
+        if (res.duplicate) {
+          await recordDeletedDuplicateInFirestore(linkedRepo.id, res.duplicate);
+        }
+        if (res.file) {
+          const existingSet = new Set(filesRef.current.map((f) => f.id));
+          await upsertFilesInFirestore(linkedRepo.id, [res.file], existingSet);
+          const st = await fetchAnalysisStatus();
+          syncTasksFromStatus(st);
+        }
+        completedCount = i + 1;
+      }
+
+      setLastBatchReport(batchItems);
       setPendingFiles([]);
-      fetchAiStatus().then(setAiStatus).catch(() => {});
       if (uploadTargetFolder !== 'AUTO') {
         setSelectedFolder(uploadTargetFolder);
         setActiveTab('files');
@@ -251,7 +647,7 @@ export default function App() {
       if (completedCount > 0) {
         setPendingFiles((prev) => prev.slice(completedCount));
       }
-      setErrorMessage(err instanceof Error ? err.message : 'تعذر رفع الملفات المحددة.');
+      setErrorMessage(err instanceof Error ? err.message : 'تعذر رفع الملفات إلى Google Drive.');
     } finally {
       setIsProcessingBatch(false);
       setUploadProgress(null);
@@ -261,108 +657,183 @@ export default function App() {
   const handleCreateFolder = async (e: React.FormEvent) => {
     e.preventDefault();
     const trimmed = newFolderName.trim();
-    if (!trimmed || isAddingFolder) return;
+    if (!trimmed || isAddingFolder || !linkedRepo) return;
+    if (!driveToken) {
+      setErrorMessage('سجّل الدخول بحساب Google أولاً لإنشاء مجلد جديد في Google Drive.');
+      setDriveModalOpen(true);
+      return;
+    }
     setIsAddingFolder(true);
     setErrorMessage(null);
     try {
-      const updated = await createFolder(trimmed);
-      setWorkspace(updated);
+      const created = await createDriveFolderApi(trimmed, linkedRepo.driveFolderId);
+      await upsertFoldersInFirestore(linkedRepo.id, [created]);
       setNewFolderName('');
       setShowNewFolderInput(false);
-      setSelectedFolder(trimmed);
+      setSelectedFolder(created.name);
       setActiveTab('files');
     } catch (err) {
-      setErrorMessage(err instanceof Error ? err.message : 'تعذر إنشاء المجلد.');
+      setErrorMessage(err instanceof Error ? err.message : 'تعذر إنشاء المجلد على Google Drive.');
     } finally {
       setIsAddingFolder(false);
     }
   };
 
-  const handleStartRename = (file: OrganizedFile) => {
-    setEditingFileId(file.id);
-    setEditingNameValue(file.finalName);
-  };
-
-  const handleSaveRename = async (fileId: string) => {
+  const handleSaveRename = async (file: OrganizedFile) => {
     const trimmed = editingNameValue.trim();
-    if (!trimmed) return;
+    if (!trimmed || !linkedRepo) return;
+    if (!driveToken) {
+      setErrorMessage('يرجى تسجيل الدخول بحساب Google لتحديث اسم الملف في Drive.');
+      setDriveModalOpen(true);
+      return;
+    }
     try {
-      const updated = await updateOrganizedFile(fileId, { finalName: trimmed });
-      setWorkspace(updated);
+      const res = await renameOrMoveDriveFileApi(file.driveFileId || file.id, {
+        fileId: file.id,
+        newName: trimmed,
+      });
+      await updateFileRenameOrMoveInFirestore(linkedRepo.id, file.id, {
+        finalName: res.finalName || trimmed,
+        folderId: file.folderId,
+        folderName: file.folderName,
+        namingStatus: 'renamed_after_review',
+      });
       setEditingFileId(null);
-      fetchAiStatus().then(setAiStatus).catch(() => {});
     } catch (err) {
       setErrorMessage(err instanceof Error ? err.message : 'تعذر تعديل اسم الملف.');
     }
   };
 
-  const handleChangeFolder = async (fileId: string, nextFolder: string) => {
+  const handleChangeFolder = async (fileId: string, nextFolderName: string) => {
+    const file = files.find((f) => f.id === fileId);
+    if (!file || !linkedRepo) return;
+    if (!driveToken) {
+      setErrorMessage('يرجى تسجيل الدخول بحساب Google لنقل الملف على Drive.');
+      setDriveModalOpen(true);
+      return;
+    }
+    const targetFolderObj = folderItems.find((fi) => fi.name === nextFolderName);
+    if (!targetFolderObj) {
+      setErrorMessage('تعذر العثور على معرف المجلد المستهدف على Drive.');
+      return;
+    }
     try {
-      const updated = await updateOrganizedFile(fileId, { folderName: nextFolder });
-      setWorkspace(updated);
-      fetchAiStatus().then(setAiStatus).catch(() => {});
+      await renameOrMoveDriveFileApi(file.driveFileId || file.id, {
+        fileId: file.id,
+        addParentId: targetFolderObj.driveFolderId,
+        removeParentId: file.folderId || undefined,
+        nextFolderName,
+      });
+      await updateFileRenameOrMoveInFirestore(linkedRepo.id, file.id, {
+        finalName: file.finalName,
+        folderId: targetFolderObj.driveFolderId,
+        folderName: nextFolderName,
+        namingStatus: file.namingStatus,
+      });
     } catch (err) {
-      setErrorMessage(err instanceof Error ? err.message : 'تعذر نقل الملف.');
+      setErrorMessage(err instanceof Error ? err.message : 'تعذر نقل الملف إلى المجلد الجديد.');
     }
   };
 
-  const handleDeleteFile = async (fileId: string) => {
-    try {
-      const updated = await deleteOrganizedFile(fileId);
-      setWorkspace(updated);
-      setConfirmDeleteId(null);
-      fetchAiStatus().then(setAiStatus).catch(() => {});
-    } catch (err) {
-      setErrorMessage(err instanceof Error ? err.message : 'تعذر حذف الملف.');
+  const handleConfirmPermanentDelete = async () => {
+    if (!deleteTargetFile || !linkedRepo || isDeletingFile) return;
+    if (!driveToken) {
+      setErrorMessage('يرجى تسجيل الدخول بحساب Google لحذف الملف نهائياً من Drive.');
+      setDeleteTargetFile(null);
+      setDriveModalOpen(true);
+      return;
     }
-  };
-
-  const handleSmartAudit = async () => {
-    if (isAuditing) return;
-    setIsAuditing(true);
+    setIsDeletingFile(true);
     setErrorMessage(null);
     try {
-      const result = await runSmartAudit();
-      setWorkspace(result.workspace);
-      setAuditReport(result.audit);
-      fetchAiStatus().then(setAiStatus).catch(() => {});
+      await deleteDriveFileApi(deleteTargetFile.driveFileId || deleteTargetFile.id, deleteTargetFile.id);
+      await permanentlyDeleteFileInFirestore(
+        linkedRepo.id,
+        deleteTargetFile.id,
+        deleteTargetFile.driveFileId || deleteTargetFile.id,
+        deleteTargetFile.finalName
+      );
+      setDeleteTargetFile(null);
+      if (previewFileId === deleteTargetFile.id) {
+        setPreviewFileId(null);
+      }
     } catch (err) {
-      setErrorMessage(err instanceof Error ? err.message : 'تعذر تنفيذ الفحص الذكي للملفات.');
+      setErrorMessage(err instanceof Error ? err.message : 'تعذر حذف الملف نهائياً.');
     } finally {
-      setIsAuditing(false);
+      setIsDeletingFile(false);
     }
   };
 
-  const handleAskLocalAi = async (query: string, folderFilter: string) => {
+  const handleAskLocalAi = async (queryText: string, folderFilter: string) => {
     setIsQueryingAi(true);
     setAiError(null);
     try {
-      const res = await askLocalAi(query, folderFilter);
+      const res = await askLocalAi(queryText, folderFilter);
       setAiQueryResponse(res);
     } catch (err) {
-      setAiError(err instanceof Error ? err.message : 'تعذر البحث في قاعدة المعرفة المحلية.');
+      setAiError(err instanceof Error ? err.message : 'تعذر البحث في قاعدة المعرفة.');
     } finally {
       setIsQueryingAi(false);
     }
   };
 
-  const handleTriggerAiSync = async (force = false) => {
+  const handleTriggerAiSync = async () => {
     setAiError(null);
+    const pending = files.filter((f) => f.analysisStatus !== 'completed' || !f.aiSummary);
+    const targets = pending.length > 0 ? pending : files;
+    if (targets.length === 0) return;
     try {
-      const status = await triggerAiSync(force);
-      setAiStatus(status);
+      const res = await enqueueAnalysisFiles(targets, true);
+      syncTasksFromStatus(res.status);
     } catch (err) {
-      setAiError(err instanceof Error ? err.message : 'تعذر تحديث قاعدة المعرفة المحلية.');
+      setAiError(err instanceof Error ? err.message : 'تعذر تشغيل فحص وتلخيص الكتب.');
+    }
+  };
+
+  const handleDownloadFolderZip = async (folderName: string) => {
+    if (downloadingZip) return;
+    const folderFiles = files.filter((f) => f.folderName === folderName);
+    if (folderFiles.length === 0) return;
+    setDownloadingZip(true);
+    try {
+      await triggerZipArchiveDownload(folderFiles, folderName);
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : 'تعذر تنزيل المجلد مضغوطاً.');
+    } finally {
+      setDownloadingZip(false);
+    }
+  };
+
+  const handleDownloadAllZip = async () => {
+    if (downloadingZip || files.length === 0) return;
+    setDownloadingZip(true);
+    try {
+      await triggerZipArchiveDownload(files, linkedRepo?.driveFolderName || 'مكتبة_Google_Drive');
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : 'تعذر تنزيل الأرشيف الكامل.');
+    } finally {
+      setDownloadingZip(false);
     }
   };
 
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900 flex flex-col">
-      {/* Top Bar Contract: Responsive across mobile, tablet, desktop */}
-      <header className="sticky top-0 z-30 bg-white border-b border-slate-200 px-3.5 sm:px-6 py-2.5 sm:py-3.5">
-        <div className="max-w-[1440px] mx-auto flex flex-col md:flex-row md:items-center justify-between gap-2.5 md:gap-6 lg:gap-8">
+      {/* Epic Animated Live Sync & Analysis Notification Bar */}
+      <LiveSyncNotificationBar
+        tasks={visibleTasks}
+        isSyncingDrive={isSyncingDrive}
+        syncStatusText={syncStatusText}
+        githubConfigured={Boolean(aiStatus?.githubConfigured || githubInfo?.configured)}
+        onDismissTask={(fileId) => {
+          dismissedTasksRef.current.add(fileId);
+          setVisibleTasks((prev) => prev.filter((t) => t.fileId !== fileId));
+        }}
+      />
+
+      {/* Top Header */}
+      <header className="sticky top-0 z-30 bg-white border-b border-slate-200 px-3.5 sm:px-6 py-2.5 sm:py-3">
+        <div className="max-w-[1440px] mx-auto flex flex-col md:flex-row md:items-center justify-between gap-2.5 md:gap-4">
           <div className="flex items-center justify-between gap-3">
-            {/* Zone 1: Single text element wordmark */}
             <button
               type="button"
               onClick={() => {
@@ -374,18 +845,31 @@ export default function App() {
               منظّم المناهج والملفات
             </button>
 
-            {/* Mobile/Tablet compact primary CTA */}
-            <a
-              href={getAllFoldersZipDownloadUrl()}
-              download="جميع_المجلدات_المنظمة.zip"
-              className="md:hidden inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-blue-600 rounded-lg hover:bg-blue-700 transition-colors whitespace-nowrap shrink-0"
-            >
-              <Archive className="w-3.5 h-3.5" />
-              <span>تنزيل الكل (ZIP)</span>
-            </a>
+            <div className="flex md:hidden items-center gap-1.5">
+              {linkedRepo && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    driveToken ? void runTwoWayDriveSync() : setDriveModalOpen(true)
+                  }
+                  disabled={isSyncingDrive}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-blue-700 bg-blue-50 border border-blue-200 rounded-lg whitespace-nowrap cursor-pointer"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${isSyncingDrive ? 'animate-spin' : ''}`} />
+                  <span>{driveToken ? 'مزامنة' : 'ربط Drive'}</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setDriveModalOpen(true)}
+                className="p-1.5 text-slate-600 bg-slate-100 rounded-lg cursor-pointer"
+                aria-label="إعدادات Drive"
+              >
+                <Settings className="w-4 h-4" />
+              </button>
+            </div>
           </div>
 
-          {/* Zone 2: Concise single-line nav links (horizontally scrollable on very narrow phones) */}
           <nav className="flex items-center gap-4 sm:gap-6 text-xs sm:text-sm font-medium overflow-x-auto border-t md:border-t-0 border-slate-100 pt-2 md:pt-0">
             <button
               type="button"
@@ -407,7 +891,7 @@ export default function App() {
                   : 'border-transparent text-slate-600 hover:text-slate-900'
               }`}
             >
-              تقرير المراجعة الأخيرة
+              تقرير الرفع الأخير
             </button>
             <button
               type="button"
@@ -419,51 +903,97 @@ export default function App() {
               }`}
             >
               المكررات المحذوفة
-              {workspace && workspace.deletedDuplicates.length > 0 && (
+              {deletedDuplicates.length > 0 && (
                 <span className="mr-1.5 font-mono text-xs text-slate-500 tabular-nums">
-                  ({workspace.deletedDuplicates.length})
+                  ({deletedDuplicates.length})
                 </span>
               )}
             </button>
           </nav>
 
-          {/* Zone 3: Desktop primary CTA */}
-          <div className="hidden md:block shrink-0">
-            <a
-              href={getAllFoldersZipDownloadUrl()}
-              download="جميع_المجلدات_المنظمة.zip"
-              className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-white bg-blue-600 rounded-lg hover:bg-blue-700 transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600"
+          {/* Desktop Drive / Auth / ZIP Controls */}
+          <div className="hidden md:flex items-center gap-2 shrink-0">
+            {linkedRepo && (
+              <button
+                type="button"
+                onClick={() =>
+                  driveToken ? void runTwoWayDriveSync() : setDriveModalOpen(true)
+                }
+                disabled={isSyncingDrive}
+                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-blue-700 bg-blue-50 border border-blue-200 rounded-lg hover:bg-blue-100 disabled:opacity-60 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${isSyncingDrive ? 'animate-spin' : ''}`} />
+                <span>{isSyncingDrive ? 'جاري المزامنة...' : 'مزامنة مع درايف'}</span>
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={() => setDriveModalOpen(true)}
+              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
-              <Archive className="w-4 h-4" />
-              <span>تنزيل جميع المجلدات (ZIP)</span>
-            </a>
+              <Cloud className="w-3.5 h-3.5 text-blue-600" />
+              <span>{linkedRepo ? linkedRepo.driveFolderName : 'ربط Google Drive'}</span>
+            </button>
+
+            {user ? (
+              <button
+                type="button"
+                onClick={() => void signOutFirebase()}
+                title={`تسجيل الخروج (${user.email || ''})`}
+                className="p-2 text-slate-500 hover:text-red-600 bg-slate-50 hover:bg-red-50 border border-slate-200 rounded-lg transition-colors cursor-pointer shrink-0"
+              >
+                <LogOut className="w-4 h-4" />
+              </button>
+            ) : (
+              <GoogleSignInButton
+                onClick={() => void handleGoogleSignIn().catch((e) => setErrorMessage(e.message))}
+                label="دخول Google"
+              />
+            )}
+
+            {files.length > 0 && (
+              <button
+                type="button"
+                onClick={() => void handleDownloadAllZip()}
+                disabled={downloadingZip}
+                className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-semibold text-white bg-blue-600 rounded-lg hover:bg-blue-700 disabled:opacity-60 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                {downloadingZip ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Archive className="w-3.5 h-3.5" />
+                )}
+                <span>تنزيل الكل (ZIP)</span>
+              </button>
+            )}
           </div>
         </div>
       </header>
 
-      {/* Main Workspace Canvas */}
+      {/* Main Content */}
       <div className="flex-1 max-w-[1440px] w-full mx-auto flex flex-col lg:flex-row">
-        {/* Mobile & Tablet Compact Folders Bar + Collapsible Drawer */}
-        <div className="lg:hidden bg-white border-b border-slate-200 px-3.5 sm:px-5 py-3 flex flex-col gap-2.5">
-          <div className="flex items-center justify-between gap-2">
-            <button
-              type="button"
-              onClick={() => setMobileFoldersOpen((v) => !v)}
-              className="inline-flex items-center gap-2 text-xs sm:text-sm font-bold text-slate-900 cursor-pointer"
-            >
-              <FolderOpen className="w-4 h-4 text-blue-600 shrink-0" />
-              <span>
-                المجلدات ({workspace?.folders.length ?? 0})
-                {selectedFolder !== 'ALL' ? ` · ${selectedFolder}` : ''}
-              </span>
-              <ChevronDown
-                className={`w-4 h-4 text-slate-500 transition-transform ${
-                  mobileFoldersOpen ? 'rotate-180' : ''
-                }`}
-              />
-            </button>
+        {/* Mobile Folder Drawer */}
+        {linkedRepo && (
+          <div className="lg:hidden bg-white border-b border-slate-200 px-3.5 sm:px-5 py-3 flex flex-col gap-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <button
+                type="button"
+                onClick={() => setMobileFoldersOpen((v) => !v)}
+                className="inline-flex items-center gap-2 text-xs sm:text-sm font-bold text-slate-900 cursor-pointer"
+              >
+                <FolderOpen className="w-4 h-4 text-blue-600 shrink-0" />
+                <span>
+                  المجلدات ({folderNames.length})
+                  {selectedFolder !== 'ALL' ? ` · ${selectedFolder}` : ''}
+                </span>
+                <ChevronDown
+                  className={`w-4 h-4 text-slate-500 transition-transform ${
+                    mobileFoldersOpen ? 'rotate-180' : ''
+                  }`}
+                />
+              </button>
 
-            <div className="flex items-center gap-2">
               <button
                 type="button"
                 onClick={() => {
@@ -475,123 +1005,105 @@ export default function App() {
                 <FolderPlus className="w-3.5 h-3.5" />
                 <span>مجلد جديد</span>
               </button>
-              <button
-                type="button"
-                onClick={handleSmartAudit}
-                disabled={isAuditing}
-                className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-slate-800 bg-slate-100 border border-slate-200 rounded-lg hover:bg-slate-200 disabled:opacity-60 cursor-pointer whitespace-nowrap"
-              >
-                {isAuditing ? (
-                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                ) : (
-                  <ShieldCheck className="w-3.5 h-3.5 text-emerald-700" />
-                )}
-                <span>فحص ذكي</span>
-              </button>
             </div>
-          </div>
 
-          {/* Horizontal quick folder switcher for phones & tablets */}
-          {!mobileFoldersOpen && workspace && (
-            <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
-              <button
-                type="button"
-                onClick={() => {
-                  setSelectedFolder('ALL');
-                  setActiveTab('files');
-                }}
-                className={`px-2.5 py-1 rounded-lg text-xs whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
-                  selectedFolder === 'ALL' && activeTab === 'files'
-                    ? 'bg-slate-900 text-white font-semibold'
-                    : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
-                }`}
-              >
-                الكل ({workspace.files.length})
-              </button>
-              {workspace.folders.map((folder) => {
-                const count = folderCounts.get(folder) ?? 0;
-                const isSelected = selectedFolder === folder && activeTab === 'files';
-                return (
-                  <button
-                    key={folder}
-                    type="button"
-                    onClick={() => {
-                      setSelectedFolder(folder);
-                      setActiveTab('files');
-                    }}
-                    className={`px-2.5 py-1 rounded-lg text-xs whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
-                      isSelected
-                        ? 'bg-blue-600 text-white font-semibold'
-                        : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
-                    }`}
-                  >
-                    {folder} ({count})
-                  </button>
-                );
-              })}
-            </div>
-          )}
-
-          {mobileFoldersOpen && (
-            <div className="flex flex-col gap-2 pt-1 border-t border-slate-100">
-              {showNewFolderInput && (
-                <form onSubmit={handleCreateFolder} className="flex items-center gap-2">
-                  <input
-                    type="text"
-                    value={newFolderName}
-                    onChange={(e) => setNewFolderName(e.target.value)}
-                    placeholder="اسم المجلد الجديد..."
-                    className="flex-1 min-w-0 px-3 py-1.5 text-xs bg-slate-50 border border-slate-300 rounded-lg focus:outline-none focus:border-blue-600"
-                  />
-                  <button
-                    type="submit"
-                    disabled={isAddingFolder || !newFolderName.trim()}
-                    className="px-3 py-1.5 text-xs font-semibold text-white bg-slate-900 rounded-lg hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer"
-                  >
-                    إضافة
-                  </button>
-                </form>
-              )}
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+            {!mobileFoldersOpen && (
+              <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
                 <button
                   type="button"
                   onClick={() => {
                     setSelectedFolder('ALL');
                     setActiveTab('files');
-                    setMobileFoldersOpen(false);
                   }}
-                  className={`flex items-center justify-between gap-2 px-3 py-2 rounded-lg text-xs transition-colors cursor-pointer ${
+                  className={`px-2.5 py-1 rounded-lg text-xs whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
                     selectedFolder === 'ALL' && activeTab === 'files'
-                      ? 'bg-slate-900 text-white font-medium'
-                      : 'bg-slate-50 text-slate-700 hover:bg-slate-100'
+                      ? 'bg-slate-900 text-white font-semibold'
+                      : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
                   }`}
                 >
-                  <span className="flex items-center gap-2 truncate">
-                    <FolderOpen className="w-4 h-4 shrink-0" />
-                    <span className="truncate">جميع المجلدات</span>
-                  </span>
-                  <span className="font-mono tabular-nums">{workspace?.files.length ?? 0}</span>
+                  الكل ({files.length})
                 </button>
-
-                {workspace?.folders.map((folder) => {
+                {folderNames.map((folder) => {
                   const count = folderCounts.get(folder) ?? 0;
                   const isSelected = selectedFolder === folder && activeTab === 'files';
                   return (
-                    <div
+                    <button
                       key={folder}
-                      className={`flex items-center justify-between gap-1 rounded-lg ${
-                        isSelected ? 'bg-blue-50 text-blue-800' : 'bg-slate-50 text-slate-700'
+                      type="button"
+                      onClick={() => {
+                        setSelectedFolder(folder);
+                        setActiveTab('files');
+                      }}
+                      className={`px-2.5 py-1 rounded-lg text-xs whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
+                        isSelected
+                          ? 'bg-blue-600 text-white font-semibold'
+                          : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
                       }`}
                     >
+                      {folder} ({count})
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+
+            {mobileFoldersOpen && (
+              <div className="flex flex-col gap-2 pt-1 border-t border-slate-100">
+                {showNewFolderInput && (
+                  <form onSubmit={handleCreateFolder} className="flex items-center gap-2">
+                    <input
+                      type="text"
+                      value={newFolderName}
+                      onChange={(e) => setNewFolderName(e.target.value)}
+                      placeholder="اسم المجلد الجديد في Drive..."
+                      className="flex-1 min-w-0 px-3 py-1.5 text-xs bg-slate-50 border border-slate-300 rounded-lg focus:outline-none focus:border-blue-600"
+                    />
+                    <button
+                      type="submit"
+                      disabled={isAddingFolder || !newFolderName.trim()}
+                      className="px-3 py-1.5 text-xs font-semibold text-white bg-slate-900 rounded-lg hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      إضافة
+                    </button>
+                  </form>
+                )}
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectedFolder('ALL');
+                      setActiveTab('files');
+                      setMobileFoldersOpen(false);
+                    }}
+                    className={`flex items-center justify-between gap-2 px-3 py-2 rounded-lg text-xs cursor-pointer ${
+                      selectedFolder === 'ALL' && activeTab === 'files'
+                        ? 'bg-slate-900 text-white font-medium'
+                        : 'bg-slate-50 text-slate-700 hover:bg-slate-100'
+                    }`}
+                  >
+                    <span className="flex items-center gap-2 truncate">
+                      <FolderOpen className="w-4 h-4 shrink-0" />
+                      <span className="truncate">جميع المجلدات</span>
+                    </span>
+                    <span className="font-mono tabular-nums">{files.length}</span>
+                  </button>
+
+                  {folderNames.map((folder) => {
+                    const count = folderCounts.get(folder) ?? 0;
+                    const isSelected = selectedFolder === folder && activeTab === 'files';
+                    return (
                       <button
+                        key={folder}
                         type="button"
                         onClick={() => {
                           setSelectedFolder(folder);
                           setActiveTab('files');
                           setMobileFoldersOpen(false);
                         }}
-                        className="flex-1 min-w-0 flex items-center justify-between gap-2 px-3 py-2 text-xs text-right cursor-pointer"
+                        className={`flex items-center justify-between gap-2 px-3 py-2 rounded-lg text-xs text-right cursor-pointer ${
+                          isSelected ? 'bg-blue-50 text-blue-800' : 'bg-slate-50 text-slate-700'
+                        }`}
                       >
                         <span className="flex items-center gap-2 min-w-0">
                           <Folder className={`w-3.5 h-3.5 shrink-0 ${isSelected ? 'text-blue-600' : 'text-slate-400'}`} />
@@ -599,1035 +1111,855 @@ export default function App() {
                         </span>
                         <span className="font-mono tabular-nums text-slate-500">{count}</span>
                       </button>
-                      {count > 0 && (
-                        <a
-                          href={getFolderZipDownloadUrl(folder)}
-                          download={`${folder}.zip`}
-                          className="p-2 text-slate-400 hover:text-blue-600 shrink-0"
-                        >
-                          <Download className="w-3.5 h-3.5" />
-                        </a>
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
-            </div>
-          )}
-        </div>
-
-        {/* Desktop Sidebar: Persistent Folders List */}
-        <aside className="hidden lg:flex w-72 shrink-0 bg-white border-l border-slate-200 p-5 flex-col gap-5">
-          <div className="flex items-center justify-between gap-2">
-            <h2 className="text-sm font-bold text-slate-900">المجلدات المعتمدة</h2>
-            <button
-              type="button"
-              onClick={() => setShowNewFolderInput((v) => !v)}
-              className="inline-flex items-center gap-1.5 text-xs font-medium text-blue-600 hover:text-blue-700 whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              <FolderPlus className="w-4 h-4" />
-              <span>مجلد جديد</span>
-            </button>
-          </div>
-
-          {showNewFolderInput && (
-            <form onSubmit={handleCreateFolder} className="flex items-center gap-2">
-              <input
-                type="text"
-                value={newFolderName}
-                onChange={(e) => setNewFolderName(e.target.value)}
-                placeholder="اسم المجلد الجديد..."
-                className="flex-1 min-w-0 px-3 py-1.5 text-xs bg-slate-50 border border-slate-300 rounded-lg focus:outline-none focus:border-blue-600"
-              />
-              <button
-                type="submit"
-                disabled={isAddingFolder || !newFolderName.trim()}
-                className="px-3 py-1.5 text-xs font-semibold text-white bg-slate-900 rounded-lg hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer"
-              >
-                إضافة
-              </button>
-            </form>
-          )}
-
-          <div className="flex flex-col gap-1">
-            <button
-              type="button"
-              onClick={() => {
-                setSelectedFolder('ALL');
-                setActiveTab('files');
-              }}
-              className={`w-full flex items-center justify-between gap-3 px-3 py-2 rounded-lg text-sm transition-colors cursor-pointer ${
-                selectedFolder === 'ALL' && activeTab === 'files'
-                  ? 'bg-slate-900 text-white font-medium'
-                  : 'text-slate-700 hover:bg-slate-100'
-              }`}
-            >
-              <span className="flex items-center gap-2.5 truncate">
-                <FolderOpen className="w-4 h-4 shrink-0" />
-                <span className="truncate">جميع المجلدات</span>
-              </span>
-              <span className="font-mono text-xs tabular-nums shrink-0 opacity-80">
-                {workspace?.files.length ?? 0}
-              </span>
-            </button>
-
-            {workspace?.folders.map((folder) => {
-              const count = folderCounts.get(folder) ?? 0;
-              const isSelected = selectedFolder === folder && activeTab === 'files';
-              return (
-                <div
-                  key={folder}
-                  className={`group flex items-center justify-between gap-1 rounded-lg transition-colors ${
-                    isSelected ? 'bg-blue-50 text-blue-800' : 'text-slate-700 hover:bg-slate-100'
-                  }`}
-                >
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setSelectedFolder(folder);
-                      setActiveTab('files');
-                    }}
-                    className="flex-1 min-w-0 flex items-center justify-between gap-2 px-3 py-2 text-sm text-right cursor-pointer"
-                  >
-                    <span className="flex items-center gap-2.5 min-w-0">
-                      <Folder
-                        className={`w-4 h-4 shrink-0 ${
-                          isSelected ? 'text-blue-600' : 'text-slate-400'
-                        }`}
-                      />
-                      <span className="truncate font-medium">{folder}</span>
-                    </span>
-                    <span className="font-mono text-xs tabular-nums text-slate-500 shrink-0">
-                      {count}
-                    </span>
-                  </button>
-
-                  {count > 0 && (
-                    <a
-                      href={getFolderZipDownloadUrl(folder)}
-                      download={`${folder}.zip`}
-                      title={`تنزيل مجلد ${folder} مضغوطاً`}
-                      className="p-2 text-slate-400 hover:text-blue-600 transition-colors shrink-0"
-                    >
-                      <Download className="w-3.5 h-3.5" />
-                    </a>
-                  )}
+                    );
+                  })}
                 </div>
-              );
-            })}
+              </div>
+            )}
           </div>
+        )}
 
-          <div className="mt-auto pt-4 border-t border-slate-200 flex flex-col gap-3">
-            <button
-              type="button"
-              onClick={handleSmartAudit}
-              disabled={isAuditing}
-              className="w-full inline-flex items-center justify-center gap-2 px-3 py-2 text-xs font-semibold text-slate-800 bg-slate-100 hover:bg-slate-200 border border-slate-200 rounded-lg transition-colors disabled:opacity-60 cursor-pointer"
-            >
-              {isAuditing ? (
-                <>
-                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                  <span>جاري الفحص الذكي...</span>
-                </>
-              ) : (
-                <>
-                  <ShieldCheck className="w-3.5 h-3.5 text-emerald-700" />
-                  <span>فحص ذكي لحفظ الملفات</span>
-                </>
-              )}
-            </button>
-            <p className="text-xs text-slate-500 leading-relaxed">
-              تبقى قائمة المجلدات والملفات محفوظة داخل ملفات التطبيق تلقائياً، ويمكنك تشغيل الفحص الذكي للتحقق من حفظ كل الملفات.
-            </p>
-          </div>
-        </aside>
+        {/* Desktop Sidebar */}
+        {linkedRepo && (
+          <aside className="hidden lg:flex w-72 shrink-0 bg-white border-l border-slate-200 p-5 flex-col gap-5">
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="text-sm font-bold text-slate-900">مجلدات Google Drive</h2>
+              <button
+                type="button"
+                onClick={() => setShowNewFolderInput((v) => !v)}
+                className="inline-flex items-center gap-1.5 text-xs font-medium text-blue-600 hover:text-blue-700 whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <FolderPlus className="w-4 h-4" />
+                <span>مجلد جديد</span>
+              </button>
+            </div>
+
+            {showNewFolderInput && (
+              <form onSubmit={handleCreateFolder} className="flex items-center gap-2">
+                <input
+                  type="text"
+                  value={newFolderName}
+                  onChange={(e) => setNewFolderName(e.target.value)}
+                  placeholder="اسم المجلد الجديد..."
+                  className="flex-1 min-w-0 px-3 py-1.5 text-xs bg-slate-50 border border-slate-300 rounded-lg focus:outline-none focus:border-blue-600"
+                />
+                <button
+                  type="submit"
+                  disabled={isAddingFolder || !newFolderName.trim()}
+                  className="px-3 py-1.5 text-xs font-semibold text-white bg-slate-900 rounded-lg hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  إضافة
+                </button>
+              </form>
+            )}
+
+            <div className="flex flex-col gap-1">
+              <button
+                type="button"
+                onClick={() => {
+                  setSelectedFolder('ALL');
+                  setActiveTab('files');
+                }}
+                className={`w-full flex items-center justify-between gap-3 px-3 py-2 rounded-lg text-sm transition-colors cursor-pointer ${
+                  selectedFolder === 'ALL' && activeTab === 'files'
+                    ? 'bg-slate-900 text-white font-medium'
+                    : 'text-slate-700 hover:bg-slate-100'
+                }`}
+              >
+                <span className="flex items-center gap-2.5 truncate">
+                  <FolderOpen className="w-4 h-4 shrink-0" />
+                  <span className="truncate">جميع المجلدات</span>
+                </span>
+                <span className="font-mono text-xs tabular-nums shrink-0 opacity-80">
+                  {files.length}
+                </span>
+              </button>
+
+              {folderNames.map((folder) => {
+                const count = folderCounts.get(folder) ?? 0;
+                const isSelected = selectedFolder === folder && activeTab === 'files';
+                return (
+                  <div
+                    key={folder}
+                    className={`group flex items-center justify-between gap-1 rounded-lg transition-colors ${
+                      isSelected ? 'bg-blue-50 text-blue-800' : 'text-slate-700 hover:bg-slate-100'
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSelectedFolder(folder);
+                        setActiveTab('files');
+                      }}
+                      className="flex-1 min-w-0 flex items-center justify-between gap-2 px-3 py-2 text-sm text-right cursor-pointer"
+                    >
+                      <span className="flex items-center gap-2.5 min-w-0">
+                        <Folder
+                          className={`w-4 h-4 shrink-0 ${
+                            isSelected ? 'text-blue-600' : 'text-slate-400'
+                          }`}
+                        />
+                        <span className="truncate font-medium">{folder}</span>
+                      </span>
+                      <span className="font-mono text-xs tabular-nums text-slate-500 shrink-0">
+                        {count}
+                      </span>
+                    </button>
+
+                    {count > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => void handleDownloadFolderZip(folder)}
+                        title={`تنزيل مجلد ${folder} مضغوطاً`}
+                        className="p-2 text-slate-400 hover:text-blue-600 transition-colors shrink-0 cursor-pointer"
+                      >
+                        <Download className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+
+            <div className="mt-auto pt-4 border-t border-slate-200 space-y-2 text-xs text-slate-600">
+              <div className="flex items-center gap-1.5 font-semibold text-slate-800">
+                <Globe className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                <span className="truncate">{linkedRepo.driveFolderName}</span>
+              </div>
+              <p className="leading-relaxed text-slate-500">
+                المستودع مربوط بشكل دائم مع Google Drive وقاعدة البيانات؛ أي إضافة أو تعديل أو حذف يتزامن تلقائياً للجميع.
+              </p>
+              <button
+                type="button"
+                onClick={() => setDriveModalOpen(true)}
+                className="w-full px-3 py-2 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors cursor-pointer"
+              >
+                إعدادات الربط و GitHub Actions
+              </button>
+            </div>
+          </aside>
+        )}
 
         {/* Main Viewport */}
         <main className="flex-1 min-w-0 p-3.5 sm:p-5 lg:p-8 flex flex-col gap-4 sm:gap-6">
-          {/* Error Banner */}
           {errorMessage && (
             <div className="flex items-center justify-between gap-4 px-4 py-3 bg-red-50 border border-red-200 rounded-lg text-sm text-red-800">
               <span>{errorMessage}</span>
               <button
                 type="button"
                 onClick={() => setErrorMessage(null)}
-                className="text-red-600 hover:text-red-800 cursor-pointer"
+                className="text-red-600 hover:text-red-800 cursor-pointer shrink-0"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
           )}
 
-          {/* Smart Audit Result Banner */}
-          {auditReport && (
-            <div className="flex items-center justify-between gap-4 px-4 py-3 bg-emerald-50 border border-emerald-200 rounded-lg text-xs text-emerald-900">
-              <div className="flex items-center gap-2 leading-relaxed">
-                <ShieldCheck className="w-4 h-4 text-emerald-700 shrink-0" />
-                <span>
-                  نتيجة الفحص الذكي: تم التحقق من حفظ{' '}
-                  <strong className="font-mono tabular-nums">{auditReport.verifiedCount}</strong> من أصل{' '}
-                  <strong className="font-mono tabular-nums">{auditReport.totalFiles}</strong> ملف داخل ملفات التطبيق
-                  {auditReport.repairedCount > 0 && `، وتمت استعادة وحفظ ${auditReport.repairedCount} ملف`}
-                  {auditReport.importedCount > 0 && `، وتم ضم وحفظ ${auditReport.importedCount} ملف جديد من المشروع`}
-                  {auditReport.missingCount > 0 && ` (تعذر العثور على ${auditReport.missingCount} ملف)`}.
-                </span>
+          {/* Empty State when NO Drive Repository is linked yet */}
+          {!repoLoading && !linkedRepo && (
+            <section className="bg-white border border-slate-200 rounded-2xl p-6 sm:p-10 text-center max-w-2xl mx-auto my-6 space-y-5 shadow-sm">
+              <div className="w-14 h-14 rounded-2xl bg-blue-50 text-blue-600 flex items-center justify-center mx-auto">
+                <Cloud className="w-7 h-7" />
               </div>
-              <button
-                type="button"
-                onClick={() => setAuditReport(null)}
-                className="text-emerald-700 hover:text-emerald-950 cursor-pointer shrink-0"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-          )}
-
-          {/* Local AI Knowledge Base & Fast Descriptive Search */}
-          <LocalAiAssistantPanel
-            folders={workspace?.folders ?? []}
-            aiStatus={aiStatus}
-            isQuerying={isQueryingAi}
-            queryResponse={aiQueryResponse}
-            aiError={aiError}
-            onAsk={handleAskLocalAi}
-            onClearResults={() => setAiQueryResponse(null)}
-            onSyncNow={handleTriggerAiSync}
-            onPreviewFile={(fileId) => setPreviewFileId(fileId)}
-            onOpenFolder={(folderName) => {
-              setSelectedFolder(folderName);
-              setActiveTab('files');
-            }}
-          />
-
-          {/* Upload & Full-Review Panel */}
-          <section className="bg-white border border-slate-200 rounded-xl p-3.5 sm:p-5">
-            <div className="flex flex-col md:flex-row md:items-center justify-between gap-3.5 sm:gap-4 mb-4">
-              <div>
-                <h1 className="text-sm sm:text-base font-bold text-slate-900">
-                  رفع ومراجعة ملفات جديدة
+              <div className="space-y-2">
+                <h1 className="text-lg sm:text-xl font-bold text-slate-900">
+                  المكتبة فارغة — اربط مجلد Google Drive للبدء
                 </h1>
-                <p className="text-xs text-slate-500 mt-1 leading-relaxed">
-                  الملفات المسماة بأسماء واضحة تبقى كما هي، والملفات غير المسماة أو المرمّزة أو الصور تُقرأ وتُراجع وتُسمّى وتُفرز تلقائياً مع حذف التكرارات.
+                <p className="text-xs sm:text-sm text-slate-600 leading-relaxed max-w-lg mx-auto">
+                  تم تفريغ جميع الملفات الثابتة بالكامل. اربط مجلدك على Google Drive الآن ليقوم النظام باستيراد جميع المجلدات والكتب، وقراءتها وتلخيصها تلقائياً، وحفظها في قاعدة البيانات للأبد لجميع المستخدمين مع مزامنة ثنائية الاتجاه.
                 </p>
               </div>
-
-              <div className="flex flex-wrap items-center gap-2 sm:gap-2.5 shrink-0">
-                <input
-                  ref={fileInputRef}
-                  type="file"
-                  multiple
-                  className="hidden"
-                  onChange={(e) => {
-                    if (e.target.files) {
-                      handleFilesSelected(e.target.files);
-                      e.target.value = '';
-                    }
-                  }}
-                />
-                <input
-                  ref={(el) => {
-                    folderInputRef.current = el;
-                    if (el) {
-                      el.webkitdirectory = true;
-                    }
-                  }}
-                  type="file"
-                  multiple
-                  className="hidden"
-                  onChange={(e) => {
-                    if (e.target.files) {
-                      handleFilesSelected(e.target.files);
-                      e.target.value = '';
-                    }
-                  }}
-                />
+              <div className="flex flex-wrap items-center justify-center gap-3 pt-1">
+                {!user && (
+                  <GoogleSignInButton
+                    onClick={() => void handleGoogleSignIn().catch((e) => setErrorMessage(e.message))}
+                    label="تسجيل الدخول بحساب Google"
+                  />
+                )}
                 <button
                   type="button"
-                  onClick={() => fileInputRef.current?.click()}
-                  className="flex-1 sm:flex-initial inline-flex items-center justify-center gap-2 px-3.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  onClick={() => setDriveModalOpen(true)}
+                  className="inline-flex items-center gap-2 px-5 py-2.5 text-sm font-semibold text-white bg-blue-600 rounded-lg hover:bg-blue-700 transition-colors cursor-pointer whitespace-nowrap"
                 >
-                  <Upload className="w-4 h-4" />
-                  <span>اختيار ملفات</span>
+                  <Link2 className="w-4 h-4" />
+                  <span>اختيار أو ربط مجلد Google Drive</span>
                 </button>
-                <button
-                  type="button"
-                  onClick={() => folderInputRef.current?.click()}
-                  className="flex-1 sm:flex-initial inline-flex items-center justify-center gap-2 px-3.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-                >
-                  <FolderUp className="w-4 h-4" />
-                  <span>اختيار مجلد</span>
-                </button>
-                {pendingFiles.length > 0 && (
-                  <button
-                    type="button"
-                    onClick={handleProcessUpload}
-                    disabled={isProcessingBatch}
-                    className="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-4 py-2 text-xs font-semibold text-white bg-blue-600 rounded-lg hover:bg-blue-700 disabled:opacity-60 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-                  >
-                    {isProcessingBatch ? (
-                      <>
-                        <Loader2 className="w-4 h-4 animate-spin" />
-                        <span>
-                          {uploadTargetFolder === 'AUTO'
-                            ? 'جاري المراجعة الكاملة...'
-                            : 'جاري الرفع والحفظ...'}
-                        </span>
-                      </>
-                    ) : (
-                      <span>
-                        {uploadTargetFolder === 'AUTO'
-                          ? `بدء المراجعة والتنظيم (${pendingFiles.length})`
-                          : `رفع مباشر إلى «${uploadTargetFolder}» (${pendingFiles.length})`}
-                      </span>
-                    )}
-                  </button>
-                )}
               </div>
-            </div>
+            </section>
+          )}
 
-            {workspace && (
-              <div className="mb-3 flex flex-col sm:flex-row sm:flex-wrap sm:items-center gap-2 text-xs">
-                <label htmlFor="upload-target-folder" className="font-medium text-slate-700">
-                  مجلد الحفظ المستهدف:
-                </label>
-                <select
-                  id="upload-target-folder"
-                  value={uploadTargetFolder}
-                  onChange={(e) => setUploadTargetFolder(e.target.value)}
-                  className="w-full sm:w-auto max-w-full px-3 py-1.5 text-xs font-medium bg-slate-50 border border-slate-300 rounded-lg text-slate-800 focus:outline-none focus:border-blue-600 cursor-pointer"
-                >
-                  <option value="AUTO">تصنيف ومراجعة تلقائية حسب المحتوى</option>
-                  {workspace.folders.map((folder) => (
-                    <option key={folder} value={folder}>
-                      رفع مباشر إلى: {folder} (بدون مراجعة)
-                    </option>
-                  ))}
-                </select>
-                {selectedFolder !== 'ALL' && uploadTargetFolder !== selectedFolder && (
-                  <button
-                    type="button"
-                    onClick={() => setUploadTargetFolder(selectedFolder)}
-                    className="text-xs font-medium text-blue-600 hover:text-blue-800 cursor-pointer"
-                  >
-                    اختيار المجلد المفتوح («{selectedFolder}»)
-                  </button>
-                )}
-              </div>
-            )}
+          {/* Active Workspace Panels */}
+          {linkedRepo && (
+            <>
+              <LocalAiAssistantPanel
+                folders={folderNames}
+                aiStatus={aiStatus}
+                isQuerying={isQueryingAi}
+                queryResponse={aiQueryResponse}
+                aiError={aiError}
+                onAsk={handleAskLocalAi}
+                onClearResults={() => setAiQueryResponse(null)}
+                onSyncNow={handleTriggerAiSync}
+                onPreviewFile={(fileId) => setPreviewFileId(fileId)}
+                onDownloadFile={(fileId) => {
+                  const target = files.find((f) => f.id === fileId);
+                  if (target) void triggerAuthenticatedFileDownload(target);
+                }}
+                onOpenFolder={(folderName) => {
+                  setSelectedFolder(folderName);
+                  setActiveTab('files');
+                }}
+              />
 
-            <div
-              onDragOver={(e) => {
-                e.preventDefault();
-                setIsDragging(true);
-              }}
-              onDragLeave={() => setIsDragging(false)}
-              onDrop={(e) => {
-                e.preventDefault();
-                setIsDragging(false);
-                if (e.dataTransfer.files) {
-                  handleFilesSelected(e.dataTransfer.files);
-                }
-              }}
-              onClick={() => {
-                if (pendingFiles.length === 0) fileInputRef.current?.click();
-              }}
-              className={`border border-dashed rounded-lg px-4 py-4 transition-colors ${
-                isDragging
-                  ? 'border-blue-500 bg-blue-50/50'
-                  : 'border-slate-300 bg-slate-50/60 hover:border-slate-400'
-              } ${pendingFiles.length === 0 ? 'cursor-pointer' : ''}`}
-            >
-              {pendingFiles.length === 0 ? (
-                <div className="text-center text-xs text-slate-500 py-2">
-                  اسحب الملفات وأفلتها هنا (PDF، مستندات، صور، نصوص) أو اضغط على «اختيار ملفات»
-                </div>
-              ) : (
-                <div className="flex flex-col gap-2">
-                  <div className="text-xs font-medium text-slate-700">
-                    ملفات جاهزة للمراجعة ({pendingFiles.length}):
+              {/* Upload directly to Google Drive */}
+              <section className="bg-white border border-slate-200 rounded-xl p-3.5 sm:p-5">
+                <div className="flex flex-col md:flex-row md:items-center justify-between gap-3.5 sm:gap-4 mb-4">
+                  <div>
+                    <h1 className="text-sm sm:text-base font-bold text-slate-900">
+                      رفع ملفات جديدة مباشرة إلى Google Drive
+                    </h1>
+                    <p className="text-xs text-slate-500 mt-1 leading-relaxed">
+                      أي ملف ترفعه يُفحص ويُسمّى ويُرفع إلى مجلدك في Google Drive ثم يُقرأ ويُلخّص فوراً وتُحفظ خلاصته للجميع.
+                    </p>
                   </div>
-                  <div className="divide-y divide-slate-200 bg-white border border-slate-200 rounded-lg">
-                    {pendingFiles.map((file, idx) => (
-                      <div
-                        key={`${file.name}-${idx}`}
-                        className="flex items-center justify-between gap-3 px-3 py-2 text-xs"
-                      >
-                        <div className="flex items-center gap-2 min-w-0">
-                          <FileText className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-                          <span className="truncate font-mono text-slate-800" dir="auto">
-                            {file.name}
-                          </span>
-                          <span className="text-slate-400">·</span>
-                          <span className="font-mono text-slate-500 tabular-nums shrink-0">
-                            {formatBytes(file.size)}
-                          </span>
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() => handleRemovePending(idx)}
-                          disabled={isProcessingBatch}
-                          className="text-slate-400 hover:text-red-600 cursor-pointer shrink-0 disabled:opacity-40"
-                        >
-                          <X className="w-3.5 h-3.5" />
-                        </button>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              )}
-            </div>
 
-            {isProcessingBatch && uploadProgress && (
-              <div className="mt-3 px-4 py-3 bg-blue-50/70 border border-blue-200 rounded-lg space-y-2 text-xs">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-2 min-w-0 text-slate-800">
-                    <Loader2 className="w-3.5 h-3.5 animate-spin text-blue-600 shrink-0" />
-                    <span className="font-semibold shrink-0">
-                      ملف {uploadProgress.fileIndex} من {uploadProgress.totalFiles}:
-                    </span>
-                    <span className="truncate font-mono text-slate-700" dir="auto">
-                      {uploadProgress.fileName}
-                    </span>
-                  </div>
-                  <span className="font-medium text-blue-800 shrink-0">
-                    {uploadProgress.phase === 'uploading'
-                      ? `جاري الرفع (${uploadProgress.percent}%)`
-                      : uploadTargetFolder === 'AUTO'
-                        ? 'جاري المراجعة والحفظ في ملفات المشروع...'
-                        : 'جاري الحفظ في ملفات المشروع...'}
-                  </span>
-                </div>
-                <progress
-                  value={uploadProgress.percent}
-                  max={100}
-                  className="w-full h-2 rounded-full overflow-hidden [&::-webkit-progress-bar]:bg-slate-200 [&::-webkit-progress-value]:bg-blue-600 [&::-moz-progress-bar]:bg-blue-600"
-                />
-              </div>
-            )}
-          </section>
-
-          {/* Compact Metric Summary Row (unboxed metadata style) */}
-          {workspace && (
-            <div className="flex flex-wrap items-center justify-between gap-4 px-1 text-xs text-slate-600 border-b border-slate-200 pb-4">
-              <div className="flex flex-wrap items-center gap-3">
-                <span>
-                  إجمالي الملفات المعتمدة:{' '}
-                  <strong className="font-mono text-slate-900 tabular-nums">
-                    {workspace.files.length}
-                  </strong>
-                </span>
-                <span aria-hidden="true">·</span>
-                <span>
-                  ملفات سُمّيت بعد المراجعة:{' '}
-                  <strong className="font-mono text-slate-900 tabular-nums">
-                    {renamedCount}
-                  </strong>
-                </span>
-                <span aria-hidden="true">·</span>
-                <span>
-                  المجلدات:{' '}
-                  <strong className="font-mono text-slate-900 tabular-nums">
-                    {workspace.folders.length}
-                  </strong>
-                </span>
-                <span aria-hidden="true">·</span>
-                <span>
-                  مكررات محذوفة:{' '}
-                  <strong className="font-mono text-red-700 tabular-nums">
-                    {workspace.deletedDuplicates.length}
-                  </strong>
-                </span>
-              </div>
-
-              {activeTab === 'files' && (
-                <div className="w-full sm:w-auto flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5">
-                  <div className="relative w-full sm:w-56">
-                    <Search className="w-3.5 h-3.5 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <div className="flex flex-wrap items-center gap-2 sm:gap-2.5 shrink-0">
                     <input
-                      type="text"
-                      value={searchQuery}
-                      onChange={(e) => setSearchQuery(e.target.value)}
-                      placeholder="بحث بالاسم أو المحتوى..."
-                      className="w-full pr-8 pl-3 py-2 sm:py-1.5 text-xs bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-600"
+                      ref={fileInputRef}
+                      type="file"
+                      multiple
+                      className="hidden"
+                      onChange={(e) => {
+                        if (e.target.files) {
+                          handleFilesSelected(e.target.files);
+                          e.target.value = '';
+                        }
+                      }}
                     />
-                  </div>
-                  {selectedFolder !== 'ALL' && (
-                    <a
-                      href={getFolderZipDownloadUrl(selectedFolder)}
-                      download={`${selectedFolder}.zip`}
-                      className="inline-flex items-center justify-center gap-1.5 px-3 py-2 sm:py-1.5 text-xs font-semibold text-blue-700 bg-blue-50 border border-blue-200 rounded-lg hover:bg-blue-100 transition-colors whitespace-nowrap shrink-0"
-                    >
-                      <Download className="w-3.5 h-3.5" />
-                      <span>تنزيل مجلد «{selectedFolder}» (ZIP)</span>
-                    </a>
-                  )}
-                </div>
-              )}
-            </div>
-          )}
-
-          {/* Loading Skeleton */}
-          {isLoading && (
-            <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-3">
-              <div className="h-5 bg-slate-100 rounded w-1/3" />
-              <div className="h-10 bg-slate-100 rounded w-full" />
-              <div className="h-10 bg-slate-100 rounded w-full" />
-              <div className="h-10 bg-slate-100 rounded w-full" />
-            </div>
-          )}
-
-          {/* TAB 1: Folder Explorer + Files Table */}
-          {!isLoading && workspace && activeTab === 'files' && (
-            <div className="flex flex-col gap-6">
-              {/* Folder Explorer Grid (when at root and not filtering by text) */}
-              {selectedFolder === 'ALL' && !searchQuery.trim() && (
-                <section className="space-y-3">
-                  <div className="flex items-center justify-between">
-                    <h2 className="text-sm font-bold text-slate-900">
-                      المجلدات ({workspace.folders.length})
-                    </h2>
-                    <span className="text-xs text-slate-500">
-                      اضغط على أي مجلد للدخول إليه وتصفح ملفاته
-                    </span>
-                  </div>
-
-                  <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-3">
-                    {workspace.folders.map((folder) => {
-                      const count = folderCounts.get(folder) ?? 0;
-                      return (
-                        <div
-                          key={folder}
-                          onClick={() => setSelectedFolder(folder)}
-                          role="button"
-                          tabIndex={0}
-                          onKeyDown={(e) => {
-                            if (e.key === 'Enter' || e.key === ' ') {
-                              e.preventDefault();
-                              setSelectedFolder(folder);
-                            }
-                          }}
-                          className="group bg-white border border-slate-200 hover:border-blue-400 rounded-xl p-4 flex items-center justify-between gap-3 transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-blue-600"
-                        >
-                          <div className="flex items-center gap-3 min-w-0">
-                            <div className="w-10 h-10 rounded-lg bg-slate-100 group-hover:bg-blue-50 text-slate-600 group-hover:text-blue-600 flex items-center justify-center shrink-0 transition-colors">
-                              <Folder className="w-5 h-5" />
-                            </div>
-                            <div className="min-w-0">
-                              <div className="text-sm font-bold text-slate-900 truncate group-hover:text-blue-700 transition-colors">
-                                {folder}
-                              </div>
-                              <div className="text-xs text-slate-500 font-mono tabular-nums mt-0.5">
-                                {count === 0
-                                  ? 'مجلد فارغ'
-                                  : count === 1
-                                    ? 'ملف واحد'
-                                    : `${count} ملفات`}
-                              </div>
-                            </div>
-                          </div>
-
-                          <div className="flex items-center gap-1.5 shrink-0">
-                            {count > 0 && (
-                              <a
-                                href={getFolderZipDownloadUrl(folder)}
-                                download={`${folder}.zip`}
-                                onClick={(e) => e.stopPropagation()}
-                                title={`تنزيل مجلد ${folder} مضغوطاً`}
-                                className="p-2 text-slate-400 hover:text-blue-600 hover:bg-blue-50 rounded-lg transition-colors"
-                              >
-                                <Download className="w-4 h-4" />
-                              </a>
-                            )}
-                            <span className="text-xs font-medium text-blue-600 group-hover:text-blue-700 whitespace-nowrap px-2 py-1">
-                              دخول
-                            </span>
-                          </div>
-                        </div>
-                      );
-                    })}
-                  </div>
-                </section>
-              )}
-
-              <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
-                <div className="px-5 py-3.5 border-b border-slate-200 flex flex-wrap items-center justify-between gap-4">
-                  <div className="flex items-center gap-2 text-sm font-bold text-slate-900">
-                    {selectedFolder !== 'ALL' && (
-                      <>
-                        <button
-                          type="button"
-                          onClick={() => setSelectedFolder('ALL')}
-                          className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-600 hover:text-blue-700 cursor-pointer"
-                        >
-                          <ArrowRight className="w-4 h-4" />
-                          <span>جميع المجلدات</span>
-                        </button>
-                        <span className="text-slate-300 font-normal">/</span>
-                      </>
-                    )}
-                    <span>
-                      {selectedFolder === 'ALL'
-                        ? 'كافة الملفات المنظمة'
-                        : selectedFolder}
-                    </span>
-                    <span className="font-mono text-xs font-normal text-slate-500 tabular-nums">
-                      ({filteredFiles.length})
-                    </span>
-                  </div>
-                  {selectedFolder !== 'ALL' && (
+                    <input
+                      ref={(el) => {
+                        folderInputRef.current = el;
+                        if (el) el.webkitdirectory = true;
+                      }}
+                      type="file"
+                      multiple
+                      className="hidden"
+                      onChange={(e) => {
+                        if (e.target.files) {
+                          handleFilesSelected(e.target.files);
+                          e.target.value = '';
+                        }
+                      }}
+                    />
                     <button
                       type="button"
-                      onClick={() => setSelectedFolder('ALL')}
-                      className="text-xs text-slate-600 hover:text-slate-900 cursor-pointer"
+                      onClick={() => fileInputRef.current?.click()}
+                      className="flex-1 sm:flex-initial inline-flex items-center justify-center gap-2 px-3.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                     >
-                      العودة لقائمة المجلدات
+                      <Upload className="w-4 h-4" />
+                      <span>اختيار ملفات</span>
                     </button>
+                    <button
+                      type="button"
+                      onClick={() => folderInputRef.current?.click()}
+                      className="flex-1 sm:flex-initial inline-flex items-center justify-center gap-2 px-3.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      <FolderUp className="w-4 h-4" />
+                      <span>اختيار مجلد</span>
+                    </button>
+                    {pendingFiles.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={handleProcessUpload}
+                        disabled={isProcessingBatch}
+                        className="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-4 py-2 text-xs font-semibold text-white bg-blue-600 rounded-lg hover:bg-blue-700 disabled:opacity-60 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                      >
+                        {isProcessingBatch ? (
+                          <>
+                            <Loader2 className="w-4 h-4 animate-spin" />
+                            <span>جاري الرفع إلى Drive...</span>
+                          </>
+                        ) : (
+                          <span>
+                            {uploadTargetFolder === 'AUTO'
+                              ? `رفع وتلخيص في Drive (${pendingFiles.length})`
+                              : `رفع إلى «${uploadTargetFolder}» (${pendingFiles.length})`}
+                          </span>
+                        )}
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                <div className="mb-3 flex flex-col sm:flex-row sm:flex-wrap sm:items-center gap-2 text-xs">
+                  <label htmlFor="upload-target-folder" className="font-medium text-slate-700">
+                    مجلد الحفظ في Google Drive:
+                  </label>
+                  <select
+                    id="upload-target-folder"
+                    value={uploadTargetFolder}
+                    onChange={(e) => setUploadTargetFolder(e.target.value)}
+                    className="w-full sm:w-auto max-w-full px-3 py-1.5 text-xs font-medium bg-slate-50 border border-slate-300 rounded-lg text-slate-800 focus:outline-none focus:border-blue-600 cursor-pointer"
+                  >
+                    <option value="AUTO">تصنيف وتوجيه تلقائي حسب المحتوى</option>
+                    {folderNames.map((folder) => (
+                      <option key={folder} value={folder}>
+                        رفع مباشر إلى: {folder}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div
+                  onDragOver={(e) => {
+                    e.preventDefault();
+                    setIsDragging(true);
+                  }}
+                  onDragLeave={() => setIsDragging(false)}
+                  onDrop={(e) => {
+                    e.preventDefault();
+                    setIsDragging(false);
+                    if (e.dataTransfer.files) handleFilesSelected(e.dataTransfer.files);
+                  }}
+                  onClick={() => {
+                    if (pendingFiles.length === 0) fileInputRef.current?.click();
+                  }}
+                  className={`border border-dashed rounded-lg px-4 py-4 transition-colors ${
+                    isDragging
+                      ? 'border-blue-500 bg-blue-50/50'
+                      : 'border-slate-300 bg-slate-50/60 hover:border-slate-400'
+                  } ${pendingFiles.length === 0 ? 'cursor-pointer' : ''}`}
+                >
+                  {pendingFiles.length === 0 ? (
+                    <div className="text-center text-xs text-slate-500 py-2">
+                      اسحب الملفات وأفلتها هنا للرفع إلى Google Drive أو اضغط على «اختيار ملفات»
+                    </div>
+                  ) : (
+                    <div className="flex flex-col gap-2">
+                      <div className="text-xs font-medium text-slate-700">
+                        ملفات جاهزة للرفع ({pendingFiles.length}):
+                      </div>
+                      <div className="divide-y divide-slate-200 bg-white border border-slate-200 rounded-lg">
+                        {pendingFiles.map((file, idx) => (
+                          <div
+                            key={`${file.name}-${idx}`}
+                            className="flex items-center justify-between gap-3 px-3 py-2 text-xs"
+                          >
+                            <div className="flex items-center gap-2 min-w-0">
+                              <FileText className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                              <span className="truncate font-mono text-slate-800" dir="auto">
+                                {file.name}
+                              </span>
+                              <span className="text-slate-400">·</span>
+                              <span className="font-mono text-slate-500 tabular-nums shrink-0">
+                                {formatBytes(file.size)}
+                              </span>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setPendingFiles((prev) => prev.filter((_, i) => i !== idx))
+                              }
+                              disabled={isProcessingBatch}
+                              className="text-slate-400 hover:text-red-600 cursor-pointer shrink-0 disabled:opacity-40"
+                            >
+                              <X className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
                   )}
                 </div>
 
-              {filteredFiles.length === 0 ? (
-                <div className="p-10 text-center text-sm text-slate-500">
-                  {selectedFolder === 'ALL'
-                    ? 'لا توجد ملفات مطابقة لبحثك حالياً.'
-                    : `لا توجد ملفات داخل مجلد «${selectedFolder}» حتى الآن. يمكنك رفع ملفات جديدة أو نقل ملفات إليه.`}
-                </div>
-              ) : (
-                <div className="divide-y divide-slate-200">
-                  {filteredFiles.map((file) => {
-                    const isEditing = editingFileId === file.id;
-                    const isExpanded = expandedSummaryId === file.id;
-                    const isConfirmingDelete = confirmDeleteId === file.id;
-
-                    return (
-                      <div
-                        key={file.id}
-                        className="px-3.5 sm:px-5 py-3.5 sm:py-4 hover:bg-slate-50/70 transition-colors flex flex-col gap-2.5"
-                      >
-                        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
-                          {/* File Identity */}
-                          <div className="min-w-0 flex-1">
-                            {isEditing ? (
-                              <div className="flex items-center gap-2">
-                                <input
-                                  type="text"
-                                  value={editingNameValue}
-                                  onChange={(e) => setEditingNameValue(e.target.value)}
-                                  className="flex-1 min-w-0 px-3 py-1.5 text-sm bg-white border border-blue-500 rounded-lg focus:outline-none"
-                                />
-                                <button
-                                  type="button"
-                                  onClick={() => handleSaveRename(file.id)}
-                                  className="p-1.5 text-white bg-blue-600 rounded-lg hover:bg-blue-700 cursor-pointer"
-                                  title="حفظ الاسم"
-                                >
-                                  <Check className="w-4 h-4" />
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => setEditingFileId(null)}
-                                  className="p-1.5 text-slate-600 bg-slate-100 rounded-lg hover:bg-slate-200 cursor-pointer"
-                                  title="إلغاء"
-                                >
-                                  <X className="w-4 h-4" />
-                                </button>
-                              </div>
-                            ) : (
-                              <div className="flex items-start sm:items-center gap-2 min-w-0">
-                                <FileText className="w-4 h-4 text-blue-600 shrink-0 mt-0.5 sm:mt-0" />
-                                <button
-                                  type="button"
-                                  onClick={() => setPreviewFileId(file.id)}
-                                  className="text-sm font-semibold text-slate-900 hover:text-blue-700 break-words sm:truncate text-right cursor-pointer"
-                                >
-                                  {file.finalName}
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => handleStartRename(file)}
-                                  title="تعديل الاسم"
-                                  className="p-1 text-slate-400 hover:text-slate-700 cursor-pointer shrink-0"
-                                >
-                                  <Pencil className="w-3.5 h-3.5" />
-                                </button>
-                              </div>
-                            )}
-
-                            {/* Clean Zero-Pill Metadata Line */}
-                            <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-500">
-                              <span>
-                                الأصلي:{' '}
-                                <span className="font-mono text-slate-700" dir="ltr">
-                                  {file.originalName}
-                                </span>
-                              </span>
-                              <span aria-hidden="true">·</span>
-                              <span
-                                className={
-                                  file.namingStatus === 'renamed_after_review'
-                                    ? 'text-blue-700 font-medium'
-                                    : 'text-emerald-700 font-medium'
-                                }
-                              >
-                                {file.namingStatus === 'renamed_after_review'
-                                  ? 'سُمّي بعد المراجعة الكاملة'
-                                  : 'بقي الاسم الأصلي كما هو'}
-                              </span>
-                              <span aria-hidden="true">·</span>
-                              <span className="font-mono tabular-nums">
-                                {formatBytes(file.sizeBytes)}
-                              </span>
-                              <span aria-hidden="true">·</span>
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  setExpandedSummaryId(isExpanded ? null : file.id)
-                                }
-                                className="inline-flex items-center gap-1 text-slate-600 hover:text-blue-700 cursor-pointer"
-                              >
-                                <span>{isExpanded ? 'إخفاء الملخص' : 'عرض ملخص المراجعة'}</span>
-                                <ChevronDown
-                                  className={`w-3.5 h-3.5 transition-transform ${
-                                    isExpanded ? 'rotate-180' : ''
-                                  }`}
-                                />
-                              </button>
-                            </div>
-                          </div>
-
-                          {/* Folder Selector + Download + Delete */}
-                          <div className="flex flex-wrap items-center gap-2 shrink-0">
-                            <select
-                              value={file.folderName}
-                              onChange={(e) => handleChangeFolder(file.id, e.target.value)}
-                              aria-label="المجلد المستهدف"
-                              className="w-full sm:w-auto px-3 py-2 sm:py-1.5 text-xs font-medium bg-slate-50 border border-slate-200 rounded-lg text-slate-800 focus:outline-none focus:border-blue-600 cursor-pointer"
-                            >
-                              {workspace.folders.map((folder) => (
-                                <option key={folder} value={folder}>
-                                  {folder}
-                                </option>
-                              ))}
-                            </select>
-
-                            <button
-                              type="button"
-                              onClick={() => setPreviewFileId(file.id)}
-                              className="flex-1 sm:flex-initial inline-flex items-center justify-center gap-1.5 px-3 py-2 sm:py-1.5 text-xs font-semibold text-blue-700 bg-blue-50 border border-blue-200 rounded-lg hover:bg-blue-100 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-                            >
-                              <Eye className="w-3.5 h-3.5" />
-                              <span>فتح ومعاينة</span>
-                            </button>
-
-                            <a
-                              href={getFileDownloadUrl(file.id)}
-                              download={file.finalName}
-                              className="flex-1 sm:flex-initial inline-flex items-center justify-center gap-1.5 px-3 py-2 sm:py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0"
-                            >
-                              <Download className="w-3.5 h-3.5" />
-                              <span>تنزيل</span>
-                            </a>
-
-                            {isConfirmingDelete ? (
-                              <div className="flex items-center gap-1">
-                                <button
-                                  type="button"
-                                  onClick={() => handleDeleteFile(file.id)}
-                                  className="px-2.5 py-2 sm:py-1.5 text-xs font-semibold text-white bg-red-600 rounded-lg hover:bg-red-700 cursor-pointer whitespace-nowrap"
-                                >
-                                  تأكيد الحذف
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => setConfirmDeleteId(null)}
-                                  className="px-2 py-2 sm:py-1.5 text-xs text-slate-600 hover:text-slate-900 cursor-pointer"
-                                >
-                                  تراجع
-                                </button>
-                              </div>
-                            ) : (
-                              <button
-                                type="button"
-                                onClick={() => setConfirmDeleteId(file.id)}
-                                title="حذف الملف"
-                                className="p-2 text-slate-400 hover:text-red-600 rounded-lg hover:bg-red-50 transition-colors cursor-pointer"
-                              >
-                                <Trash2 className="w-4 h-4" />
-                              </button>
-                            )}
-                          </div>
-                        </div>
-
-                        {isExpanded && (
-                          <div className="mt-1 p-3.5 bg-slate-50 border border-slate-200 rounded-lg text-xs text-slate-700 leading-relaxed space-y-1.5">
-                            <div>
-                              <span className="font-semibold text-slate-900">ملخص المحتوى: </span>
-                              {file.summary}
-                            </div>
-                            <div>
-                              <span className="font-semibold text-slate-900">سبب التصنيف: </span>
-                              {file.classificationReason}
-                            </div>
-                          </div>
-                        )}
+                {isProcessingBatch && uploadProgress && (
+                  <div className="mt-3 px-4 py-3 bg-blue-50/70 border border-blue-200 rounded-lg space-y-2 text-xs">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 min-w-0 text-slate-800">
+                        <Loader2 className="w-3.5 h-3.5 animate-spin text-blue-600 shrink-0" />
+                        <span className="font-semibold shrink-0">
+                          ملف {uploadProgress.fileIndex} من {uploadProgress.totalFiles}:
+                        </span>
+                        <span className="truncate font-mono text-slate-700" dir="auto">
+                          {uploadProgress.fileName}
+                        </span>
                       </div>
-                    );
-                  })}
-                </div>
-              )}
+                      <span className="font-medium text-blue-800 shrink-0">
+                        {uploadProgress.phase === 'uploading'
+                          ? `جاري الرفع (${uploadProgress.percent}%)`
+                          : 'جاري الحفظ في Google Drive وبدء التلخيص...'}
+                      </span>
+                    </div>
+                    <progress
+                      value={uploadProgress.percent}
+                      max={100}
+                      className="w-full h-2 rounded-full overflow-hidden [&::-webkit-progress-bar]:bg-slate-200 [&::-webkit-progress-value]:bg-blue-600 [&::-moz-progress-bar]:bg-blue-600"
+                    />
+                  </div>
+                )}
               </section>
-            </div>
-          )}
 
-          {/* TAB 2: Latest Batch Review Report */}
-          {!isLoading && workspace && activeTab === 'report' && (
-            <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
-              <div className="px-5 py-3.5 border-b border-slate-200">
-                <h2 className="text-sm font-bold text-slate-900">
-                  تقرير المراجعة الكاملة للدفعة الأخيرة ({workspace.lastBatchReport.length} ملف)
-                </h2>
-                <p className="text-xs text-slate-500 mt-0.5">
-                  يعرض الاسم الحالي لكل ملف، والاسم المقترح الجديد بعد المراجعة، والمجلد المختار، والملفات المكررة المحذوفة.
-                </p>
+              {/* Metric Row */}
+              <div className="flex flex-wrap items-center justify-between gap-4 px-1 text-xs text-slate-600 border-b border-slate-200 pb-4">
+                <div className="flex flex-wrap items-center gap-3">
+                  <span>
+                    ملفات المستودع:{' '}
+                    <strong className="font-mono text-slate-900 tabular-nums">
+                      {files.length}
+                    </strong>
+                  </span>
+                  <span aria-hidden="true">·</span>
+                  <span>
+                    ملفات مسمّاة تلقائياً:{' '}
+                    <strong className="font-mono text-slate-900 tabular-nums">
+                      {renamedCount}
+                    </strong>
+                  </span>
+                  <span aria-hidden="true">·</span>
+                  <span>
+                    المجلدات:{' '}
+                    <strong className="font-mono text-slate-900 tabular-nums">
+                      {folderNames.length}
+                    </strong>
+                  </span>
+                  <span aria-hidden="true">·</span>
+                  <span>
+                    مكررات محذوفة:{' '}
+                    <strong className="font-mono text-red-700 tabular-nums">
+                      {deletedDuplicates.length}
+                    </strong>
+                  </span>
+                </div>
+
+                {activeTab === 'files' && (
+                  <div className="w-full sm:w-auto flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5">
+                    <div className="relative w-full sm:w-56">
+                      <Search className="w-3.5 h-3.5 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                      <input
+                        type="text"
+                        value={searchQuery}
+                        onChange={(e) => setSearchQuery(e.target.value)}
+                        placeholder="بحث بالاسم أو الملخص..."
+                        className="w-full pr-8 pl-3 py-2 sm:py-1.5 text-xs bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-600"
+                      />
+                    </div>
+                    {selectedFolder !== 'ALL' && (
+                      <button
+                        type="button"
+                        onClick={() => void handleDownloadFolderZip(selectedFolder)}
+                        disabled={downloadingZip}
+                        className="inline-flex items-center justify-center gap-1.5 px-3 py-2 sm:py-1.5 text-xs font-semibold text-blue-700 bg-blue-50 border border-blue-200 rounded-lg hover:bg-blue-100 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                      >
+                        <Download className="w-3.5 h-3.5" />
+                        <span>تنزيل مجلد «{selectedFolder}» (ZIP)</span>
+                      </button>
+                    )}
+                  </div>
+                )}
               </div>
 
-              {workspace.lastBatchReport.length === 0 ? (
-                <div className="p-10 text-center text-sm text-slate-500">
-                  لم تتم مراجعة دفعات بعد.
-                </div>
-              ) : (
-                <>
-                  {/* Mobile Card List (< md) */}
-                  <div className="md:hidden divide-y divide-slate-200">
-                    {workspace.lastBatchReport.map((item, idx) => (
-                      <div key={`m-${item.originalName}-${idx}`} className="p-3.5 space-y-2 text-xs">
-                        <div className="flex items-start justify-between gap-2">
-                          <div className="min-w-0">
-                            <div className="font-mono text-slate-500 truncate" dir="ltr">
-                              {item.originalName} ({formatBytes(item.sizeBytes)})
-                            </div>
-                            <div className="font-bold text-slate-900 mt-0.5 text-sm">
-                              {item.status === 'deleted_duplicate'
-                                ? `مطابق لـ: ${item.matchedDuplicateName}`
-                                : item.finalName}
-                            </div>
-                          </div>
-                          <span
-                            className={`shrink-0 font-semibold ${
-                              item.status === 'deleted_duplicate'
-                                ? 'text-red-700'
-                                : item.status === 'renamed_after_review'
-                                  ? 'text-blue-700'
-                                  : 'text-emerald-700'
-                            }`}
-                          >
-                            {item.status === 'deleted_duplicate'
-                              ? 'حُذف (مكرر)'
-                              : item.status === 'renamed_after_review'
-                                ? 'تسمية جديدة'
-                                : 'بقي الأصلي'}
-                          </span>
-                        </div>
-                        {item.folderName && (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setSelectedFolder(item.folderName!);
-                              setActiveTab('files');
-                            }}
-                            className="inline-flex items-center gap-1 text-blue-700 font-medium cursor-pointer"
-                          >
-                            <Folder className="w-3.5 h-3.5" />
-                            <span>{item.folderName}</span>
-                          </button>
-                        )}
-                        <p className="text-slate-600 leading-relaxed">{item.summary}</p>
-                        {item.fileId && item.finalName && (
-                          <div className="flex items-center gap-2 pt-1">
-                            <button
-                              type="button"
-                              onClick={() => setPreviewFileId(item.fileId)}
-                              className="flex-1 inline-flex items-center justify-center gap-1.5 px-3 py-1.5 font-semibold text-blue-700 bg-blue-50 border border-blue-200 rounded-lg cursor-pointer"
-                            >
-                              <Eye className="w-3.5 h-3.5" />
-                              <span>معاينة</span>
-                            </button>
-                            <a
-                              href={getFileDownloadUrl(item.fileId)}
-                              download={item.finalName}
-                              className="flex-1 inline-flex items-center justify-center gap-1.5 px-3 py-1.5 font-medium text-slate-700 bg-white border border-slate-300 rounded-lg"
-                            >
-                              <Download className="w-3.5 h-3.5" />
-                              <span>تنزيل</span>
-                            </a>
-                          </div>
-                        )}
+              {/* TAB 1: Folders & Files */}
+              {activeTab === 'files' && (
+                <div className="flex flex-col gap-6">
+                  {selectedFolder === 'ALL' && !searchQuery.trim() && folderNames.length > 0 && (
+                    <section className="space-y-3">
+                      <div className="flex items-center justify-between">
+                        <h2 className="text-sm font-bold text-slate-900">
+                          المجلدات ({folderNames.length})
+                        </h2>
+                        <span className="text-xs text-slate-500">
+                          متزامنة ثنائياً مع Google Drive
+                        </span>
                       </div>
-                    ))}
-                  </div>
 
-                  {/* Desktop & Tablet Table (md+) */}
-                  <div className="hidden md:block overflow-x-auto">
-                    <table className="w-full text-right text-xs">
-                      <thead className="bg-slate-50 border-b border-slate-200 text-slate-600 font-semibold">
-                        <tr>
-                          <th className="px-4 py-3">الاسم الحالي (المرفوع)</th>
-                          <th className="px-4 py-3">الإجراء</th>
-                          <th className="px-4 py-3">الاسم الجديد / المعتمد</th>
-                          <th className="px-4 py-3">المجلد</th>
-                          <th className="px-4 py-3">تفاصيل المراجعة</th>
-                          <th className="px-4 py-3 text-left">تنزيل</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-slate-200">
-                        {workspace.lastBatchReport.map((item, idx) => (
-                          <tr key={`${item.originalName}-${idx}`} className="hover:bg-slate-50/60">
-                            <td className="px-4 py-3.5 align-top font-mono text-slate-800 whitespace-nowrap" dir="ltr">
-                              {item.originalName}
-                              <div className="text-[11px] text-slate-400 tabular-nums mt-0.5">
-                                {formatBytes(item.sizeBytes)}
+                      <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-3">
+                        {folderNames.map((folder) => {
+                          const count = folderCounts.get(folder) ?? 0;
+                          return (
+                            <div
+                              key={folder}
+                              onClick={() => setSelectedFolder(folder)}
+                              role="button"
+                              tabIndex={0}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter' || e.key === ' ') {
+                                  e.preventDefault();
+                                  setSelectedFolder(folder);
+                                }
+                              }}
+                              className="group bg-white border border-slate-200 hover:border-blue-400 rounded-xl p-4 flex items-center justify-between gap-3 transition-colors cursor-pointer"
+                            >
+                              <div className="flex items-center gap-3 min-w-0">
+                                <div className="w-10 h-10 rounded-lg bg-slate-100 group-hover:bg-blue-50 text-slate-600 group-hover:text-blue-600 flex items-center justify-center shrink-0 transition-colors">
+                                  <Folder className="w-5 h-5" />
+                                </div>
+                                <div className="min-w-0">
+                                  <div className="text-sm font-bold text-slate-900 truncate group-hover:text-blue-700 transition-colors">
+                                    {folder}
+                                  </div>
+                                  <div className="text-xs text-slate-500 font-mono tabular-nums mt-0.5">
+                                    {count === 0
+                                      ? 'مجلد فارغ'
+                                      : count === 1
+                                        ? 'ملف واحد'
+                                        : `${count} ملفات`}
+                                  </div>
+                                </div>
                               </div>
-                            </td>
-                            <td className="px-4 py-3.5 align-top whitespace-nowrap">
-                              {item.status === 'deleted_duplicate' ? (
-                                <span className="font-semibold text-red-700">حُذف (مكرر)</span>
-                              ) : item.status === 'renamed_after_review' ? (
-                                <span className="font-semibold text-blue-700">تسمية بعد المراجعة</span>
-                              ) : (
-                                <span className="font-semibold text-emerald-700">بقي الاسم الأصلي</span>
-                              )}
-                            </td>
-                            <td className="px-4 py-3.5 align-top font-semibold text-slate-900 min-w-[200px]">
-                              {item.status === 'deleted_duplicate' ? (
-                                <span className="text-red-700 font-normal">
-                                  مطابق لـ: {item.matchedDuplicateName}
-                                </span>
-                              ) : item.fileId ? (
-                                <button
-                                  type="button"
-                                  onClick={() => setPreviewFileId(item.fileId)}
-                                  className="text-right text-slate-900 hover:text-blue-700 cursor-pointer"
-                                >
-                                  {item.finalName}
-                                </button>
-                              ) : (
-                                item.finalName
-                              )}
-                            </td>
-                            <td className="px-4 py-3.5 align-top whitespace-nowrap text-slate-800">
-                              {item.folderName ? (
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    setSelectedFolder(item.folderName!);
-                                    setActiveTab('files');
-                                  }}
-                                  className="text-blue-700 hover:underline cursor-pointer"
-                                >
-                                  {item.folderName}
-                                </button>
-                              ) : (
-                                '—'
-                              )}
-                            </td>
-                            <td className="px-4 py-3.5 align-top text-slate-600 leading-relaxed min-w-[260px]">
-                              <div>{item.summary}</div>
-                              <div className="text-[11px] text-slate-500 mt-1">{item.reason}</div>
-                            </td>
-                            <td className="px-4 py-3.5 align-top text-left whitespace-nowrap">
-                              {item.fileId && item.finalName ? (
-                                <div className="inline-flex items-center gap-3">
+
+                              <div className="flex items-center gap-1.5 shrink-0">
+                                {count > 0 && (
                                   <button
                                     type="button"
-                                    onClick={() => setPreviewFileId(item.fileId)}
-                                    className="inline-flex items-center gap-1 text-slate-700 hover:text-blue-700 font-medium cursor-pointer"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      void handleDownloadFolderZip(folder);
+                                    }}
+                                    title={`تنزيل مجلد ${folder} مضغوطاً`}
+                                    className="p-2 text-slate-400 hover:text-blue-600 hover:bg-blue-50 rounded-lg transition-colors cursor-pointer"
+                                  >
+                                    <Download className="w-4 h-4" />
+                                  </button>
+                                )}
+                                <span className="text-xs font-medium text-blue-600 whitespace-nowrap px-2 py-1">
+                                  دخول
+                                </span>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </section>
+                  )}
+
+                  <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+                    <div className="px-5 py-3.5 border-b border-slate-200 flex flex-wrap items-center justify-between gap-4">
+                      <div className="flex items-center gap-2 text-sm font-bold text-slate-900">
+                        {selectedFolder !== 'ALL' && (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => setSelectedFolder('ALL')}
+                              className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-600 hover:text-blue-700 cursor-pointer"
+                            >
+                              <ArrowRight className="w-4 h-4" />
+                              <span>جميع المجلدات</span>
+                            </button>
+                            <span className="text-slate-300 font-normal">/</span>
+                          </>
+                        )}
+                        <span>
+                          {selectedFolder === 'ALL' ? 'كافة ملفات المستودع' : selectedFolder}
+                        </span>
+                        <span className="font-mono text-xs font-normal text-slate-500 tabular-nums">
+                          ({filteredFiles.length})
+                        </span>
+                      </div>
+                    </div>
+
+                    {filteredFiles.length === 0 ? (
+                      <div className="p-10 text-center text-sm text-slate-500">
+                        {files.length === 0
+                          ? 'لا توجد ملفات في المستودع بعد. اضغط «مزامنة مع درايف» لاستيراد الملفات أو ارفع ملفات جديدة.'
+                          : 'لا توجد ملفات مطابقة لبحثك حالياً.'}
+                      </div>
+                    ) : (
+                      <div className="divide-y divide-slate-200">
+                        {filteredFiles.map((file) => {
+                          const isEditing = editingFileId === file.id;
+                          const isExpanded = expandedSummaryId === file.id;
+                          const summaryText = file.aiSummary || file.summary;
+
+                          return (
+                            <div
+                              key={file.id}
+                              className="px-3.5 sm:px-5 py-3.5 sm:py-4 hover:bg-slate-50/70 transition-colors flex flex-col gap-2.5"
+                            >
+                              <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+                                <div className="min-w-0 flex-1">
+                                  {isEditing ? (
+                                    <div className="flex items-center gap-2">
+                                      <input
+                                        type="text"
+                                        value={editingNameValue}
+                                        onChange={(e) => setEditingNameValue(e.target.value)}
+                                        className="flex-1 min-w-0 px-3 py-1.5 text-sm bg-white border border-blue-500 rounded-lg focus:outline-none"
+                                      />
+                                      <button
+                                        type="button"
+                                        onClick={() => void handleSaveRename(file)}
+                                        className="p-1.5 text-white bg-blue-600 rounded-lg hover:bg-blue-700 cursor-pointer"
+                                        title="حفظ الاسم في Drive"
+                                      >
+                                        <Check className="w-4 h-4" />
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => setEditingFileId(null)}
+                                        className="p-1.5 text-slate-600 bg-slate-100 rounded-lg hover:bg-slate-200 cursor-pointer"
+                                        title="إلغاء"
+                                      >
+                                        <X className="w-4 h-4" />
+                                      </button>
+                                    </div>
+                                  ) : (
+                                    <div className="flex items-start sm:items-center gap-2 min-w-0">
+                                      <FileText className="w-4 h-4 text-blue-600 shrink-0 mt-0.5 sm:mt-0" />
+                                      <button
+                                        type="button"
+                                        onClick={() => setPreviewFileId(file.id)}
+                                        className="text-sm font-semibold text-slate-900 hover:text-blue-700 break-words sm:truncate text-right cursor-pointer"
+                                      >
+                                        {file.finalName}
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          setEditingFileId(file.id);
+                                          setEditingNameValue(file.finalName);
+                                        }}
+                                        title="تعديل الاسم في Google Drive"
+                                        className="p-1 text-slate-400 hover:text-slate-700 cursor-pointer shrink-0"
+                                      >
+                                        <Pencil className="w-3.5 h-3.5" />
+                                      </button>
+                                    </div>
+                                  )}
+
+                                  <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-500">
+                                    <span
+                                      className={
+                                        file.analysisStatus === 'completed'
+                                          ? 'text-emerald-700 font-medium'
+                                          : file.analysisStatus === 'failed'
+                                            ? 'text-red-700 font-medium'
+                                            : 'text-blue-700 font-medium'
+                                      }
+                                    >
+                                      {file.analysisStatus === 'completed'
+                                        ? 'مفهوم ومفهرس ✓'
+                                        : file.analysisStatus === 'failed'
+                                          ? 'تعذر الفحص'
+                                          : 'قيد القراءة والتلخيص...'}
+                                    </span>
+                                    <span aria-hidden="true">·</span>
+                                    <span className="font-mono tabular-nums">
+                                      {formatBytes(file.sizeBytes)}
+                                    </span>
+                                    {file.pageCount && file.pageCount > 0 ? (
+                                      <>
+                                        <span aria-hidden="true">·</span>
+                                        <span className="font-mono tabular-nums">
+                                          {file.pagesRead || file.pageCount}/{file.pageCount} ص
+                                        </span>
+                                      </>
+                                    ) : null}
+                                    <span aria-hidden="true">·</span>
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        setExpandedSummaryId(isExpanded ? null : file.id)
+                                      }
+                                      className="inline-flex items-center gap-1 text-slate-600 hover:text-blue-700 cursor-pointer"
+                                    >
+                                      <span>{isExpanded ? 'إخفاء الملخص' : 'عرض الملخص'}</span>
+                                      <ChevronDown
+                                        className={`w-3.5 h-3.5 transition-transform ${
+                                          isExpanded ? 'rotate-180' : ''
+                                        }`}
+                                      />
+                                    </button>
+                                  </div>
+                                </div>
+
+                                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                                  <select
+                                    value={file.folderName}
+                                    onChange={(e) =>
+                                      void handleChangeFolder(file.id, e.target.value)
+                                    }
+                                    aria-label="المجلد المستهدف"
+                                    className="w-full sm:w-auto px-3 py-2 sm:py-1.5 text-xs font-medium bg-slate-50 border border-slate-200 rounded-lg text-slate-800 focus:outline-none focus:border-blue-600 cursor-pointer"
+                                  >
+                                    {folderNames.map((folder) => (
+                                      <option key={folder} value={folder}>
+                                        {folder}
+                                      </option>
+                                    ))}
+                                  </select>
+
+                                  <button
+                                    type="button"
+                                    onClick={() => setPreviewFileId(file.id)}
+                                    className="flex-1 sm:flex-initial inline-flex items-center justify-center gap-1.5 px-3 py-2 sm:py-1.5 text-xs font-semibold text-blue-700 bg-blue-50 border border-blue-200 rounded-lg hover:bg-blue-100 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                                   >
                                     <Eye className="w-3.5 h-3.5" />
-                                    <span>معاينة</span>
+                                    <span>فتح ومعاينة</span>
                                   </button>
-                                  <a
-                                    href={getFileDownloadUrl(item.fileId)}
-                                    download={item.finalName}
-                                    className="inline-flex items-center gap-1 text-blue-600 hover:text-blue-800 font-medium"
+
+                                  <button
+                                    type="button"
+                                    onClick={() => void triggerAuthenticatedFileDownload(file)}
+                                    className="flex-1 sm:flex-initial inline-flex items-center justify-center gap-1.5 px-3 py-2 sm:py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                                   >
                                     <Download className="w-3.5 h-3.5" />
                                     <span>تنزيل</span>
-                                  </a>
+                                  </button>
+
+                                  <button
+                                    type="button"
+                                    onClick={() => setDeleteTargetFile(file)}
+                                    title="حذف نهائي من Google Drive وقاعدة البيانات"
+                                    className="p-2 text-slate-400 hover:text-red-600 rounded-lg hover:bg-red-50 transition-colors cursor-pointer"
+                                  >
+                                    <Trash2 className="w-4 h-4" />
+                                  </button>
                                 </div>
-                              ) : (
-                                <span className="text-slate-400">—</span>
+                              </div>
+
+                              {isExpanded && (
+                                <div className="mt-1 p-3.5 bg-slate-50 border border-slate-200 rounded-lg text-xs text-slate-700 leading-relaxed space-y-1.5">
+                                  <div>
+                                    <span className="font-semibold text-slate-900">ملخص الفهم: </span>
+                                    {summaryText}
+                                  </div>
+                                  {file.keyIdeas && file.keyIdeas.length > 0 && (
+                                    <div>
+                                      <span className="font-semibold text-slate-900">أبرز الأفكار: </span>
+                                      {file.keyIdeas.slice(0, 4).join(' · ')}
+                                    </div>
+                                  )}
+                                  {file.classificationReason && (
+                                    <div>
+                                      <span className="font-semibold text-slate-900">المصدر / التصنيف: </span>
+                                      {file.classificationReason}
+                                    </div>
+                                  )}
+                                </div>
                               )}
-                            </td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </section>
+                </div>
+              )}
+
+              {/* TAB 2: Recent Upload Report */}
+              {activeTab === 'report' && (
+                <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+                  <div className="px-5 py-3.5 border-b border-slate-200">
+                    <h2 className="text-sm font-bold text-slate-900">
+                      تقرير الرفع الأخير إلى Google Drive ({lastBatchReport.length} ملف)
+                    </h2>
                   </div>
-                </>
-              )}
-            </section>
-          )}
 
-          {/* TAB 3: Deleted Duplicates */}
-          {!isLoading && workspace && activeTab === 'duplicates' && (
-            <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
-              <div className="px-5 py-3.5 border-b border-slate-200">
-                <h2 className="text-sm font-bold text-slate-900">
-                  سجل الملفات المتشابهة والمكررة المحذوفة
-                </h2>
-                <p className="text-xs text-slate-500 mt-0.5">
-                  يتم فحص التطابق الرقمي الكامل (SHA-256) ومراجعة تشابه المحتوى لحذف أي نسخة مكررة تلقائياً.
-                </p>
-              </div>
-
-              {workspace.deletedDuplicates.length === 0 ? (
-                <div className="p-10 text-center text-sm text-slate-500">
-                  لم يتم رصد أي ملفات مكررة حتى الآن.
-                </div>
-              ) : (
-                <div className="divide-y divide-slate-200">
-                  {workspace.deletedDuplicates.map((dup) => (
-                    <div key={dup.id} className="px-5 py-4 flex flex-col gap-1.5">
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div className="flex items-center gap-2 text-sm">
-                          <span className="font-semibold text-red-700">ملف محذوف:</span>
-                          <span className="font-mono text-slate-900" dir="ltr">
-                            {dup.originalName}
-                          </span>
-                        </div>
-                        <div className="text-xs text-slate-500 font-mono tabular-nums">
-                          {formatBytes(dup.sizeBytes)} · SHA-256: {dup.sha256.slice(0, 12)}
-                        </div>
-                      </div>
-                      <div className="text-xs text-slate-700">
-                        <span className="font-semibold">الملف المعتمد المطابق: </span>
-                        {dup.matchedFileName}
-                        <span className="mx-1.5 text-slate-400">·</span>
-                        <span>في مجلد: {dup.matchedFolderName}</span>
-                      </div>
-                      <p className="text-xs text-slate-600 leading-relaxed">{dup.reason}</p>
+                  {lastBatchReport.length === 0 ? (
+                    <div className="p-10 text-center text-sm text-slate-500">
+                      لم تُرفع ملفات جديدة من هذه الجلسة بعد.
                     </div>
-                  ))}
-                </div>
+                  ) : (
+                    <div className="divide-y divide-slate-200">
+                      {lastBatchReport.map((item, idx) => (
+                        <div key={`${item.originalName}-${idx}`} className="p-4 space-y-1.5 text-xs">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-bold text-slate-900 text-sm">
+                              {item.status === 'deleted_duplicate'
+                                ? `تم منع التكرار — مطابق لـ: ${item.matchedDuplicateName}`
+                                : item.finalName}
+                            </span>
+                            <span className="font-mono text-slate-500 tabular-nums">
+                              {formatBytes(item.sizeBytes)}
+                            </span>
+                          </div>
+                          <p className="text-slate-600">{item.summary}</p>
+                          <p className="text-slate-500">{item.reason}</p>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </section>
               )}
-            </section>
+
+              {/* TAB 3: Deleted Duplicates */}
+              {activeTab === 'duplicates' && (
+                <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+                  <div className="px-5 py-3.5 border-b border-slate-200">
+                    <h2 className="text-sm font-bold text-slate-900">
+                      سجل الملفات المكررة المرفوضة ({deletedDuplicates.length})
+                    </h2>
+                  </div>
+                  {deletedDuplicates.length === 0 ? (
+                    <div className="p-10 text-center text-sm text-slate-500">
+                      لا توجد ملفات مكررة مرصودة حتى الآن.
+                    </div>
+                  ) : (
+                    <div className="divide-y divide-slate-200">
+                      {deletedDuplicates.map((dup) => (
+                        <div key={dup.id} className="px-5 py-4 space-y-1 text-xs">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-semibold text-red-700">{dup.originalName}</span>
+                            <span className="font-mono text-slate-500 tabular-nums">
+                              {formatBytes(dup.sizeBytes)}
+                            </span>
+                          </div>
+                          <div className="text-slate-700">
+                            مطابق للملف: <strong>{dup.matchedFileName}</strong> في مجلد {dup.matchedFolderName}
+                          </div>
+                          <p className="text-slate-600">{dup.reason}</p>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </section>
+              )}
+            </>
           )}
         </main>
       </div>
 
-      {previewFile && workspace && (
+      {/* Preview Modal */}
+      {previewFile && (
         <FilePreviewModal
           file={previewFile}
-          filesInScope={
-            activeTab === 'files'
-              ? filteredFiles
-              : workspace.files
-          }
-          folders={workspace.folders}
+          filesInScope={activeTab === 'files' ? filteredFiles : files}
+          folders={folderNames}
           onClose={() => setPreviewFileId(null)}
           onSelectFile={(next) => setPreviewFileId(next.id)}
-          onMoveFolder={handleChangeFolder}
+          onMoveFolder={(fileId, nextFolder) => void handleChangeFolder(fileId, nextFolder)}
         />
       )}
+
+      {/* Drive Repository Link & GitHub Actions Config Modal */}
+      <DriveConnectModal
+        isOpen={driveModalOpen}
+        user={user}
+        driveAccessToken={driveToken}
+        currentRepo={linkedRepo}
+        githubInfo={githubInfo}
+        onClose={() => setDriveModalOpen(false)}
+        onSignInGoogle={handleGoogleSignIn}
+        onLinkDriveFolder={handleLinkDriveFolder}
+        onSaveGitHubOnly={handleSaveGitHubOnly}
+      />
+
+      {/* Permanent Delete Confirmation Dialog (never window.confirm) */}
+      <ConfirmActionModal
+        isOpen={Boolean(deleteTargetFile)}
+        title="حذف نهائي من Google Drive وقاعدة البيانات"
+        description={
+          deleteTargetFile
+            ? `هل أنت متأكد من حذف «${deleteTargetFile.finalName}» نهائياً؟ سيُحذف الملف من Google Drive ومن قاعدة البيانات وملخصاته ولن يعود للمستخدمين مرة أخرى.`
+            : ''
+        }
+        confirmLabel="تأكيد الحذف النهائي"
+        isBusy={isDeletingFile}
+        onConfirm={() => void handleConfirmPermanentDelete()}
+        onCancel={() => {
+          if (!isDeletingFile) setDeleteTargetFile(null);
+        }}
+      />
     </div>
   );
 }

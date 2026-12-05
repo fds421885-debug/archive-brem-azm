@@ -1,0 +1,420 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // 1. Global Safety Net (Default Deny)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // 2. Reusable Primitives
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isAdmin() {
+      return isVerified() && (
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid)) ||
+        request.auth.token.email == 'serato2022s@gmail.com'
+      );
+    }
+
+    function isOptString(data, key, maxLen) {
+      return !(key in data) || (data[key] is string && data[key].size() <= maxLen);
+    }
+
+    function isReqString(data, key, minLen, maxLen) {
+      return (key in data) && data[key] is string && data[key].size() >= minLen && data[key].size() <= maxLen;
+    }
+
+    function isValidStringArray(arr, maxItems) {
+      return arr is list && arr.size() <= maxItems && (arr.size() == 0 || (arr[0] is string && arr[0].size() <= 512));
+    }
+
+    // 3. Entity Validators (Anti-Update-Gap Blueprints)
+    function isValidRepository(data) {
+      return data.keys().hasAll(['driveFolderId', 'driveFolderName', 'isPublic', 'ownerUid', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'driveFolderId', 'driveFolderName', 'driveFolderUrl', 'isPublic',
+          'ownerUid', 'driveChangeToken', 'githubOwner', 'githubRepo',
+          'githubWorkflow', 'lastSyncedAt', 'createdAt', 'updatedAt'
+        ])
+        && isReqString(data, 'driveFolderId', 1, 256)
+        && isReqString(data, 'driveFolderName', 1, 256)
+        && isOptString(data, 'driveFolderUrl', 512)
+        && data.isPublic is bool
+        && isValidId(data.ownerUid)
+        && isOptString(data, 'driveChangeToken', 256)
+        && isOptString(data, 'githubOwner', 128)
+        && isOptString(data, 'githubRepo', 128)
+        && isOptString(data, 'githubWorkflow', 128)
+        && isOptString(data, 'lastSyncedAt', 64)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidRepoMember(data) {
+      return data.keys().hasAll(['uid', 'role', 'addedByUid', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'role', 'addedByUid', 'createdAt', 'updatedAt'])
+        && isValidId(data.uid)
+        && data.role in ['editor', 'viewer']
+        && isValidId(data.addedByUid)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidDriveFolder(data) {
+      return data.keys().hasAll(['driveFolderId', 'name', 'ownerUid', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['driveFolderId', 'name', 'parentDriveId', 'ownerUid', 'createdAt', 'updatedAt'])
+        && isReqString(data, 'driveFolderId', 1, 256)
+        && isReqString(data, 'name', 1, 256)
+        && isOptString(data, 'parentDriveId', 256)
+        && isValidId(data.ownerUid)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidDriveFile(data) {
+      return data.keys().hasAll([
+          'driveFileId', 'originalName', 'finalName', 'folderName', 'mimeType',
+          'sizeBytes', 'namingStatus', 'analysisStatus', 'analysisProgress',
+          'analysisEngine', 'ownerUid', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'driveFileId', 'originalName', 'finalName', 'folderId', 'folderName',
+          'mimeType', 'sizeBytes', 'sha256', 'md5Checksum', 'driveModifiedTime',
+          'namingStatus', 'summary', 'classificationReason', 'aiSummary',
+          'extractedTitle', 'searchableExcerpt', 'keyIdeas', 'keywords',
+          'folderComparison', 'pageCount', 'pagesRead', 'analysisStatus',
+          'analysisProgress', 'analysisStage', 'analysisEngine', 'ownerUid',
+          'createdAt', 'updatedAt'
+        ])
+        && isReqString(data, 'driveFileId', 1, 256)
+        && isReqString(data, 'originalName', 1, 512)
+        && isReqString(data, 'finalName', 1, 512)
+        && isOptString(data, 'folderId', 256)
+        && isReqString(data, 'folderName', 1, 256)
+        && isReqString(data, 'mimeType', 1, 256)
+        && data.sizeBytes is number && data.sizeBytes >= 0
+        && isOptString(data, 'sha256', 128)
+        && isOptString(data, 'md5Checksum', 128)
+        && isOptString(data, 'driveModifiedTime', 64)
+        && data.namingStatus in ['renamed_after_review', 'kept_original_name']
+        && isOptString(data, 'summary', 4000)
+        && isOptString(data, 'classificationReason', 2000)
+        && isOptString(data, 'aiSummary', 8000)
+        && isOptString(data, 'extractedTitle', 512)
+        && isOptString(data, 'searchableExcerpt', 35000)
+        && (!('keyIdeas' in data) || isValidStringArray(data.keyIdeas, 10))
+        && (!('keywords' in data) || isValidStringArray(data.keywords, 30))
+        && isOptString(data, 'folderComparison', 4000)
+        && (!('pageCount' in data) || (data.pageCount is number && data.pageCount >= 0))
+        && (!('pagesRead' in data) || (data.pagesRead is number && data.pagesRead >= 0))
+        && data.analysisStatus in ['queued', 'downloading', 'analyzing', 'completed', 'failed']
+        && data.analysisProgress is number && data.analysisProgress >= 0 && data.analysisProgress <= 100
+        && isOptString(data, 'analysisStage', 256)
+        && data.analysisEngine in ['local', 'github_actions']
+        && isValidId(data.ownerUid)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidDeletedDuplicate(data) {
+      return data.keys().hasAll([
+          'originalName', 'sizeBytes', 'matchedFileId', 'matchedFileName',
+          'matchedFolderName', 'duplicateType', 'reason', 'ownerUid', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'originalName', 'sizeBytes', 'sha256', 'matchedFileId', 'matchedFileName',
+          'matchedFolderName', 'duplicateType', 'reason', 'ownerUid', 'createdAt', 'updatedAt'
+        ])
+        && isReqString(data, 'originalName', 1, 512)
+        && data.sizeBytes is number && data.sizeBytes >= 0
+        && isOptString(data, 'sha256', 128)
+        && isReqString(data, 'matchedFileId', 1, 256)
+        && isReqString(data, 'matchedFileName', 1, 512)
+        && isReqString(data, 'matchedFolderName', 1, 256)
+        && data.duplicateType in ['exact_hash', 'content_duplicate']
+        && isReqString(data, 'reason', 1, 2000)
+        && isValidId(data.ownerUid)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidDeletedTombstone(data) {
+      return data.keys().hasAll(['driveFileId', 'finalName', 'ownerUid', 'createdAt'])
+        && data.keys().hasOnly(['driveFileId', 'finalName', 'ownerUid', 'createdAt'])
+        && isReqString(data, 'driveFileId', 1, 256)
+        && isReqString(data, 'finalName', 1, 512)
+        && isValidId(data.ownerUid)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidUserPrivateInfo(data) {
+      return data.keys().hasAll(['uid', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'displayName', 'createdAt', 'updatedAt'])
+        && isValidId(data.uid)
+        && isOptString(data, 'email', 320)
+        && isOptString(data, 'displayName', 200)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // 4. Master Gate Helpers for Repository Access
+    function repoDoc(repoId) {
+      return get(/databases/$(database)/documents/repositories/$(repoId));
+    }
+
+    function repoExists(repoId) {
+      return exists(/databases/$(database)/documents/repositories/$(repoId));
+    }
+
+    function isRepoMember(repoId) {
+      return isSignedIn() && exists(/databases/$(database)/documents/repositories/$(repoId)/members/$(request.auth.uid));
+    }
+
+    function isRepoEditorMember(repoId) {
+      return isVerified()
+        && exists(/databases/$(database)/documents/repositories/$(repoId)/members/$(request.auth.uid))
+        && get(/databases/$(database)/documents/repositories/$(repoId)/members/$(request.auth.uid)).data.role == 'editor';
+    }
+
+    function canReadRepoData(repoData) {
+      return repoData.isPublic == true
+        || (isSignedIn() && repoData.ownerUid == request.auth.uid)
+        || isAdmin();
+    }
+
+    function canReadRepo(repoId) {
+      return repoExists(repoId) && (
+        canReadRepoData(repoDoc(repoId).data) || isRepoMember(repoId)
+      );
+    }
+
+    function canWriteRepo(repoId) {
+      return isVerified() && repoExists(repoId) && (
+        repoDoc(repoId).data.ownerUid == request.auth.uid
+        || repoDoc(repoId).data.isPublic == true
+        || isRepoEditorMember(repoId)
+        || isAdmin()
+      );
+    }
+
+    // 5. Startup Connectivity Test Doc
+    match /test/connection {
+      allow get: if true;
+      allow list, write: if false;
+    }
+
+    // 6. Admin Markers
+    match /admins/{uid} {
+      allow get: if isSignedIn() && (request.auth.uid == uid || isAdmin());
+      allow list, write: if false;
+    }
+
+    // 7. Isolated User Private PII
+    match /users/{userId}/private/{docId} {
+      allow get: if isSignedIn() && isValidId(userId) && isValidId(docId) && (request.auth.uid == userId || isAdmin());
+      allow list: if isSignedIn() && request.auth.uid == userId;
+      allow create: if isVerified()
+        && isValidId(userId) && isValidId(docId)
+        && request.auth.uid == userId
+        && isValidUserPrivateInfo(incoming())
+        && incoming().uid == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified()
+        && isValidId(userId) && isValidId(docId)
+        && request.auth.uid == userId
+        && isValidUserPrivateInfo(incoming())
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['email', 'displayName', 'updatedAt']);
+      allow delete: if false;
+    }
+
+    // 8. Linked Google Drive Repositories
+    match /repositories/{repoId} {
+      allow get: if isValidId(repoId) && (
+        canReadRepoData(existing()) || isRepoMember(repoId)
+      );
+      allow list: if existing().isPublic == true
+        || (isSignedIn() && existing().ownerUid == request.auth.uid)
+        || isAdmin();
+
+      allow create: if isVerified()
+        && isValidId(repoId)
+        && isValidRepository(incoming())
+        && incoming().ownerUid == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerified()
+        && isValidId(repoId)
+        && isValidRepository(incoming())
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin()
+          || (
+            (existing().ownerUid == request.auth.uid || existing().isPublic == true || isRepoEditorMember(repoId))
+            && (
+              incoming().diff(existing()).affectedKeys().hasOnly(['driveFolderId', 'driveFolderName', 'driveFolderUrl', 'isPublic', 'driveChangeToken', 'lastSyncedAt', 'updatedAt'])
+              || incoming().diff(existing()).affectedKeys().hasOnly(['githubOwner', 'githubRepo', 'githubWorkflow', 'updatedAt'])
+              || incoming().diff(existing()).affectedKeys().hasOnly(['driveChangeToken', 'lastSyncedAt', 'updatedAt'])
+            )
+          )
+        );
+
+      allow delete: if isVerified() && isValidId(repoId) && (existing().ownerUid == request.auth.uid || isAdmin());
+
+      // Collaborator Memberships
+      match /members/{memberUid} {
+        allow get: if isValidId(repoId) && isValidId(memberUid) && (
+          canReadRepo(repoId) || (isSignedIn() && request.auth.uid == memberUid)
+        );
+        allow list: if isSignedIn() && repoExists(repoId) && (
+          repoDoc(repoId).data.ownerUid == request.auth.uid
+          || resource.data.uid == request.auth.uid
+          || isAdmin()
+        );
+        allow create: if isVerified()
+          && isValidId(repoId) && isValidId(memberUid)
+          && isValidRepoMember(incoming())
+          && repoExists(repoId)
+          && (repoDoc(repoId).data.ownerUid == request.auth.uid || isAdmin())
+          && incoming().uid == memberUid
+          && incoming().addedByUid == request.auth.uid
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isVerified()
+          && isValidId(repoId) && isValidId(memberUid)
+          && isValidRepoMember(incoming())
+          && repoExists(repoId)
+          && (repoDoc(repoId).data.ownerUid == request.auth.uid || isAdmin())
+          && incoming().uid == existing().uid
+          && incoming().addedByUid == existing().addedByUid
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['role', 'updatedAt']);
+        allow delete: if isVerified() && isValidId(repoId) && isValidId(memberUid)
+          && repoExists(repoId)
+          && (repoDoc(repoId).data.ownerUid == request.auth.uid || isAdmin());
+      }
+
+      // Synced Drive Folders
+      match /folders/{folderId} {
+        allow get: if isValidId(repoId) && isValidId(folderId) && canReadRepo(repoId);
+        allow list: if canReadRepo(repoId);
+        allow create: if isVerified()
+          && isValidId(repoId) && isValidId(folderId)
+          && isValidDriveFolder(incoming())
+          && incoming().ownerUid == request.auth.uid
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && canWriteRepo(repoId);
+        allow update: if isVerified()
+          && isValidId(repoId) && isValidId(folderId)
+          && isValidDriveFolder(incoming())
+          && incoming().ownerUid == existing().ownerUid
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && canWriteRepo(repoId)
+          && (
+            isAdmin()
+            || incoming().diff(existing()).affectedKeys().hasOnly(['name', 'parentDriveId', 'updatedAt'])
+          );
+        allow delete: if isVerified() && isValidId(repoId) && isValidId(folderId) && canWriteRepo(repoId);
+      }
+
+      // Synced Drive Files & AI Knowledge
+      match /files/{fileId} {
+        allow get: if isValidId(repoId) && isValidId(fileId) && canReadRepo(repoId);
+        allow list: if canReadRepo(repoId);
+        allow create: if isVerified()
+          && isValidId(repoId) && isValidId(fileId)
+          && isValidDriveFile(incoming())
+          && incoming().ownerUid == request.auth.uid
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && canWriteRepo(repoId);
+        allow update: if isVerified()
+          && isValidId(repoId) && isValidId(fileId)
+          && isValidDriveFile(incoming())
+          && incoming().driveFileId == existing().driveFileId
+          && incoming().ownerUid == existing().ownerUid
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && canWriteRepo(repoId)
+          && (
+            isAdmin()
+            || incoming().diff(existing()).affectedKeys().hasOnly([
+              'finalName', 'folderId', 'folderName', 'namingStatus', 'updatedAt'
+            ])
+            || incoming().diff(existing()).affectedKeys().hasOnly([
+              'summary', 'classificationReason', 'aiSummary', 'extractedTitle',
+              'searchableExcerpt', 'keyIdeas', 'keywords', 'folderComparison',
+              'pageCount', 'pagesRead', 'analysisStatus', 'analysisProgress',
+              'analysisStage', 'analysisEngine', 'updatedAt'
+            ])
+            || incoming().diff(existing()).affectedKeys().hasOnly([
+              'originalName', 'finalName', 'folderId', 'folderName', 'mimeType',
+              'sizeBytes', 'sha256', 'md5Checksum', 'driveModifiedTime', 'namingStatus',
+              'summary', 'classificationReason', 'aiSummary', 'extractedTitle',
+              'searchableExcerpt', 'keyIdeas', 'keywords', 'folderComparison',
+              'pageCount', 'pagesRead', 'analysisStatus', 'analysisProgress',
+              'analysisStage', 'analysisEngine', 'updatedAt'
+            ])
+          );
+        allow delete: if isVerified() && isValidId(repoId) && isValidId(fileId) && canWriteRepo(repoId);
+      }
+
+      // Deleted Duplicates Log
+      match /deletedDuplicates/{dupId} {
+        allow get: if isValidId(repoId) && isValidId(dupId) && canReadRepo(repoId);
+        allow list: if canReadRepo(repoId);
+        allow create: if isVerified()
+          && isValidId(repoId) && isValidId(dupId)
+          && isValidDeletedDuplicate(incoming())
+          && incoming().ownerUid == request.auth.uid
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && canWriteRepo(repoId);
+        allow update: if false;
+        allow delete: if isVerified() && isValidId(repoId) && isValidId(dupId) && canWriteRepo(repoId);
+      }
+
+      // Permanent Deletion Tombstones
+      match /deletedTombstones/{tombstoneId} {
+        allow get: if isValidId(repoId) && isValidId(tombstoneId) && canReadRepo(repoId);
+        allow list: if canReadRepo(repoId);
+        allow create: if isVerified()
+          && isValidId(repoId) && isValidId(tombstoneId)
+          && isValidDeletedTombstone(incoming())
+          && incoming().ownerUid == request.auth.uid
+          && incoming().createdAt == request.time
+          && canWriteRepo(repoId);
+        allow update: if false;
+        allow delete: if isAdmin();
+      }
+    }
+  }
+}

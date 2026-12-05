@@ -13,11 +13,13 @@ import {
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
+import { getCachedDriveAccessToken } from '../services/firebaseClient';
 import {
+  fetchDriveBlobObjectUrl,
   fetchFileKnowledge,
   fetchFilePreviewText,
-  getFileDownloadUrl,
   getFilePreviewUrl,
+  triggerAuthenticatedFileDownload,
 } from '../services/organizerApi';
 import { AiFileKnowledge, OrganizedFile } from '../types/organizer';
 
@@ -45,16 +47,11 @@ function formatBytes(bytes: number): string {
 }
 
 interface PdfCanvasViewerProps {
+  file: OrganizedFile;
   previewUrl: string;
-  downloadUrl: string;
-  fileName: string;
 }
 
-const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
-  previewUrl,
-  downloadUrl,
-  fileName,
-}) => {
+const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({ file, previewUrl }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const [pdfDoc, setPdfDoc] = useState<pdfjsLib.PDFDocumentProxy | null>(null);
@@ -79,9 +76,11 @@ const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
     setCurrentPage(1);
 
     (async () => {
+      const token = getCachedDriveAccessToken();
       try {
         loadingTask = pdfjsLib.getDocument({
           url: previewUrl,
+          httpHeaders: token ? { Authorization: `Bearer ${token}` } : undefined,
           rangeChunkSize: 65536,
         });
         loadedDoc = await loadingTask.promise;
@@ -91,11 +90,34 @@ const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
         }
         setPdfDoc(loadedDoc);
         setNumPages(loadedDoc.numPages);
-      } catch (err) {
-        if (cancelled || (err instanceof Error && err.name === 'AbortException')) {
+      } catch (firstErr) {
+        if (cancelled || (firstErr instanceof Error && firstErr.name === 'AbortException')) {
           return;
         }
-        setPdfError(err instanceof Error ? err.message : 'تعذر عرض ملف PDF للمعاينة.');
+        // Fallback: fetch full ArrayBuffer with auth header when Range streaming isn't suitable
+        try {
+          const res = await fetch(previewUrl, {
+            headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+          });
+          if (!res.ok) {
+            throw new Error(`تعذر تحميل ملف PDF للمعاينة (${res.status}).`);
+          }
+          const buf = await res.arrayBuffer();
+          if (cancelled) return;
+          loadingTask = pdfjsLib.getDocument({ data: new Uint8Array(buf) });
+          loadedDoc = await loadingTask.promise;
+          if (cancelled) {
+            await loadingTask.destroy();
+            return;
+          }
+          setPdfDoc(loadedDoc);
+          setNumPages(loadedDoc.numPages);
+        } catch (err) {
+          if (cancelled || (err instanceof Error && err.name === 'AbortException')) {
+            return;
+          }
+          setPdfError(err instanceof Error ? err.message : 'تعذر عرض ملف PDF للمعاينة.');
+        }
       } finally {
         if (!cancelled) {
           setLoadingDoc(false);
@@ -175,34 +197,37 @@ const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
     return (
       <div className="flex-1 flex flex-col items-center justify-center gap-3 text-sm text-slate-600">
         <Loader2 className="w-6 h-6 animate-spin text-blue-600" />
-        <span>جاري تجهيز صفحات الملف للمعاينة...</span>
+        <span>جاري جلب الصفحات من Google Drive للمعاينة...</span>
       </div>
     );
   }
 
   if (pdfError) {
+    const driveViewHref = file.driveFileId
+      ? `https://drive.google.com/file/d/${encodeURIComponent(file.driveFileId)}/view`
+      : previewUrl;
     return (
       <div className="flex-1 flex flex-col items-center justify-center p-8 text-center gap-4 bg-white">
         <FileText className="w-10 h-10 text-slate-400" />
         <p className="text-sm text-red-700">{pdfError}</p>
         <div className="flex items-center gap-3">
           <a
-            href={previewUrl}
+            href={driveViewHref}
             target="_blank"
             rel="noopener noreferrer"
             className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50"
           >
             <ExternalLink className="w-4 h-4" />
-            <span>فتح في تبويب جديد</span>
+            <span>فتح في Google Drive</span>
           </a>
-          <a
-            href={downloadUrl}
-            download={fileName}
-            className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-white bg-blue-600 rounded-lg hover:bg-blue-700"
+          <button
+            type="button"
+            onClick={() => void triggerAuthenticatedFileDownload(file)}
+            className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-white bg-blue-600 rounded-lg hover:bg-blue-700 cursor-pointer"
           >
             <Download className="w-4 h-4" />
             <span>تنزيل الملف</span>
-          </a>
+          </button>
         </div>
       </div>
     );
@@ -220,7 +245,7 @@ const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
             className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md border border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100 disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed"
           >
             <ChevronRight className="w-3.5 h-3.5" />
-            <span className="hidden xs:inline sm:inline">السابقة</span>
+            <span className="hidden sm:inline">السابقة</span>
           </button>
 
           <div className="flex items-center gap-1.5 text-slate-700">
@@ -248,7 +273,7 @@ const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
             onClick={() => setCurrentPage((p) => Math.min(numPages, p + 1))}
             className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md border border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100 disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed"
           >
-            <span className="hidden xs:inline sm:inline">التالية</span>
+            <span className="hidden sm:inline">التالية</span>
             <ChevronLeft className="w-3.5 h-3.5" />
           </button>
         </div>
@@ -316,9 +341,12 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
   const [textTruncated, setTextTruncated] = useState(false);
   const [textLoading, setTextLoading] = useState(false);
   const [textError, setTextError] = useState<string | null>(null);
-  const [imageFailed, setImageFailed] = useState(false);
+  const [mediaBlobUrl, setMediaBlobUrl] = useState<string | null>(null);
+  const [mediaLoading, setMediaLoading] = useState(false);
+  const [mediaFailed, setMediaFailed] = useState(false);
   const [showDetails, setShowDetails] = useState(false);
   const [knowledge, setKnowledge] = useState<AiFileKnowledge | null>(null);
+  const [downloading, setDownloading] = useState(false);
 
   const currentIndex = filesInScope.findIndex((f) => f.id === file.id);
   const hasPrev = currentIndex > 0;
@@ -335,7 +363,6 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
   }, [onClose]);
 
   useEffect(() => {
-    setImageFailed(false);
     setTextContent(null);
     setTextError(null);
     setTextTruncated(false);
@@ -344,7 +371,7 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
 
     let active = true;
     setTextLoading(true);
-    fetchFilePreviewText(file.id)
+    fetchFilePreviewText(file)
       .then((res) => {
         if (active) {
           setTextContent(res.text);
@@ -363,7 +390,40 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
     return () => {
       active = false;
     };
-  }, [file.id, isTextOrOffice]);
+  }, [file, isTextOrOffice]);
+
+  useEffect(() => {
+    setMediaFailed(false);
+    setMediaBlobUrl(null);
+    if (!isImage && !isVideo && !isAudio) return;
+
+    let active = true;
+    let createdUrl: string | null = null;
+    setMediaLoading(true);
+
+    fetchDriveBlobObjectUrl(file, 'preview')
+      .then((url) => {
+        if (!active) {
+          URL.revokeObjectURL(url);
+          return;
+        }
+        createdUrl = url;
+        setMediaBlobUrl(url);
+      })
+      .catch(() => {
+        if (active) setMediaFailed(true);
+      })
+      .finally(() => {
+        if (active) setMediaLoading(false);
+      });
+
+    return () => {
+      active = false;
+      if (createdUrl) {
+        URL.revokeObjectURL(createdUrl);
+      }
+    };
+  }, [file, isImage, isVideo, isAudio]);
 
   useEffect(() => {
     setKnowledge(null);
@@ -378,8 +438,29 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
     };
   }, [file.id]);
 
-  const previewUrl = getFilePreviewUrl(file.id);
-  const downloadUrl = getFileDownloadUrl(file.id);
+  const previewUrl = getFilePreviewUrl(file);
+  const driveViewHref = file.driveFileId
+    ? `https://drive.google.com/file/d/${encodeURIComponent(file.driveFileId)}/view`
+    : previewUrl;
+
+  const displaySummary = knowledge?.aiSummary || file.aiSummary || file.summary;
+  const displayComparison = knowledge?.folderComparison || file.folderComparison || '';
+  const displayIdeas =
+    knowledge?.keyIdeas && knowledge.keyIdeas.length > 0
+      ? knowledge.keyIdeas
+      : file.keyIdeas || [];
+  const displayPageCount = knowledge?.pageCount || file.pageCount || 0;
+  const displayPagesRead = knowledge?.pagesRead || file.pagesRead || 0;
+
+  const handleDownloadClick = async () => {
+    if (downloading) return;
+    setDownloading(true);
+    try {
+      await triggerAuthenticatedFileDownload(file);
+    } finally {
+      setDownloading(false);
+    }
+  };
 
   return (
     <div
@@ -465,23 +546,28 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
             </button>
 
             <a
-              href={previewUrl}
+              href={driveViewHref}
               target="_blank"
               rel="noopener noreferrer"
               className="inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 transition-colors whitespace-nowrap"
             >
               <ExternalLink className="w-3.5 h-3.5" />
-              <span className="hidden sm:inline">فتح في تبويب</span>
+              <span className="hidden sm:inline">فتح في Drive</span>
             </a>
 
-            <a
-              href={downloadUrl}
-              download={file.finalName}
-              className="inline-flex items-center gap-1.5 px-3 sm:px-3.5 py-1.5 text-xs font-semibold text-white bg-blue-600 rounded-lg hover:bg-blue-700 transition-colors whitespace-nowrap"
+            <button
+              type="button"
+              onClick={handleDownloadClick}
+              disabled={downloading}
+              className="inline-flex items-center gap-1.5 px-3 sm:px-3.5 py-1.5 text-xs font-semibold text-white bg-blue-600 rounded-lg hover:bg-blue-700 disabled:opacity-60 transition-colors whitespace-nowrap cursor-pointer"
             >
-              <Download className="w-3.5 h-3.5" />
+              {downloading ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <Download className="w-3.5 h-3.5" />
+              )}
               <span>تنزيل</span>
-            </a>
+            </button>
 
             <button
               type="button"
@@ -500,24 +586,26 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
             <div className="space-y-1.5 flex-1 leading-relaxed">
               <div>
                 <span className="font-semibold text-slate-900">ملخص المحتوى: </span>
-                {knowledge?.aiSummary || file.summary}
+                {displaySummary}
               </div>
-              <div>
-                <span className="font-semibold text-slate-900">سبب التصنيف: </span>
-                {file.classificationReason}
-              </div>
-              {knowledge?.folderComparison && (
+              {file.classificationReason && (
                 <div>
-                  <span className="font-semibold text-slate-900">مقارنته مع ملفات المجلد: </span>
-                  {knowledge.folderComparison}
+                  <span className="font-semibold text-slate-900">سبب التصنيف: </span>
+                  {file.classificationReason}
                 </div>
               )}
-              {knowledge && knowledge.keyIdeas.length > 0 && (
+              {displayComparison && (
+                <div>
+                  <span className="font-semibold text-slate-900">مقارنته مع ملفات المجلد: </span>
+                  {displayComparison}
+                </div>
+              )}
+              {displayIdeas.length > 0 && (
                 <div>
                   <span className="font-semibold text-slate-900">
-                    أبرز الأفكار ({knowledge.pagesRead}/{knowledge.pageCount || knowledge.pagesRead} صفحة):{' '}
+                    أبرز الأفكار ({displayPagesRead}/{displayPageCount || displayPagesRead} صفحة):{' '}
                   </span>
-                  <span>{knowledge.keyIdeas.slice(0, 3).join(' · ')}</span>
+                  <span>{displayIdeas.slice(0, 3).join(' · ')}</span>
                 </div>
               )}
             </div>
@@ -541,56 +629,66 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
         {/* Preview Body */}
         <div className="flex-1 min-h-0 bg-slate-100 flex flex-col">
           {isPdf ? (
-            <PdfCanvasViewer
-              key={file.id}
-              previewUrl={previewUrl}
-              downloadUrl={downloadUrl}
-              fileName={file.finalName}
-            />
+            <PdfCanvasViewer key={file.id} file={file} previewUrl={previewUrl} />
           ) : isImage ? (
             <div className="flex-1 overflow-auto flex items-center justify-center p-6">
-              {imageFailed ? (
+              {mediaLoading ? (
+                <div className="flex items-center gap-2 text-sm text-slate-600">
+                  <Loader2 className="w-5 h-5 animate-spin text-blue-600" />
+                  <span>جاري جلب الصورة من Google Drive...</span>
+                </div>
+              ) : mediaFailed || !mediaBlobUrl ? (
                 <div className="text-center text-sm text-slate-600 space-y-3">
                   <p>تعذر عرض الصورة مباشرة داخل المتصفح.</p>
-                  <a
-                    href={downloadUrl}
-                    download={file.finalName}
-                    className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-white bg-blue-600 rounded-lg hover:bg-blue-700"
+                  <button
+                    type="button"
+                    onClick={handleDownloadClick}
+                    className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-white bg-blue-600 rounded-lg hover:bg-blue-700 cursor-pointer"
                   >
                     <Download className="w-4 h-4" />
                     <span>تنزيل الصورة</span>
-                  </a>
+                  </button>
                 </div>
               ) : (
                 <img
-                  src={previewUrl}
+                  src={mediaBlobUrl}
                   alt={file.finalName}
-                  referrerPolicy="no-referrer"
-                  onError={() => setImageFailed(true)}
                   className="max-w-full max-h-full object-contain rounded-lg border border-slate-200 bg-white"
                 />
               )}
             </div>
           ) : isVideo ? (
             <div className="flex-1 flex items-center justify-center p-6">
-              <video
-                key={file.id}
-                src={previewUrl}
-                controls
-                className="max-w-full max-h-full rounded-lg bg-black"
-              />
+              {mediaLoading ? (
+                <Loader2 className="w-6 h-6 animate-spin text-blue-600" />
+              ) : mediaBlobUrl ? (
+                <video
+                  key={file.id}
+                  src={mediaBlobUrl}
+                  controls
+                  className="max-w-full max-h-full rounded-lg bg-black"
+                />
+              ) : (
+                <p className="text-sm text-slate-600">تعذر تشغيل الفيديو من Google Drive.</p>
+              )}
             </div>
           ) : isAudio ? (
             <div className="flex-1 flex flex-col items-center justify-center p-6 gap-4">
               <div className="text-sm font-semibold text-slate-800">{file.finalName}</div>
-              <audio key={file.id} src={previewUrl} controls className="w-full max-w-md" />
+              {mediaLoading ? (
+                <Loader2 className="w-6 h-6 animate-spin text-blue-600" />
+              ) : mediaBlobUrl ? (
+                <audio key={file.id} src={mediaBlobUrl} controls className="w-full max-w-md" />
+              ) : (
+                <p className="text-sm text-slate-600">تعذر تشغيل الملف الصوتي.</p>
+              )}
             </div>
           ) : isTextOrOffice ? (
             <div className="flex-1 overflow-auto p-6 bg-white">
               {textLoading ? (
                 <div className="flex items-center justify-center gap-2 text-sm text-slate-500 py-16">
                   <Loader2 className="w-4 h-4 animate-spin" />
-                  <span>جاري تحميل محتوى الملف...</span>
+                  <span>جاري تحميل محتوى الملف من Google Drive...</span>
                 </div>
               ) : textError ? (
                 <div className="text-center text-sm text-red-700 py-12">{textError}</div>
@@ -617,16 +715,16 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
                 <h3 className="text-base font-bold text-slate-900">
                   هذا التنسيق لا يدعم المعاينة التفاعلية المباشرة
                 </h3>
-                <p className="text-xs text-slate-600 leading-relaxed">{file.summary}</p>
+                <p className="text-xs text-slate-600 leading-relaxed">{displaySummary}</p>
               </div>
-              <a
-                href={downloadUrl}
-                download={file.finalName}
-                className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-white bg-blue-600 rounded-lg hover:bg-blue-700"
+              <button
+                type="button"
+                onClick={handleDownloadClick}
+                className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-white bg-blue-600 rounded-lg hover:bg-blue-700 cursor-pointer"
               >
                 <Download className="w-4 h-4" />
                 <span>تنزيل الملف لفتحه على جهازك</span>
-              </a>
+              </button>
             </div>
           )}
         </div>

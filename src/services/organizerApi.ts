@@ -1,10 +1,15 @@
-import {
+import { getCachedDriveAccessToken } from './firebaseClient';
+import type {
   AiFileKnowledge,
   AiQueryResponse,
   AiScanStatus,
   BatchReportItem,
-  SmartAuditResponse,
-  WorkspaceSnapshot,
+  DeletedDuplicateEntry,
+  DeletedTombstoneEntry,
+  DriveFolderItem,
+  DriveSyncResponse,
+  GitHubWorkflowRunInfo,
+  OrganizedFile,
 } from '../types/organizer';
 
 export interface UploadProgressInfo {
@@ -15,7 +20,24 @@ export interface UploadProgressInfo {
   phase: 'uploading' | 'processing';
 }
 
-const CHUNK_SIZE = 4 * 1024 * 1024; // 4 MB chunks (safe under proxy limits)
+export interface GitHubConfigPublicInfo {
+  configured: boolean;
+  owner: string;
+  repo: string;
+  workflow: string;
+  batchSize: number;
+  activeRuns: GitHubWorkflowRunInfo[];
+}
+
+const CHUNK_SIZE = 4 * 1024 * 1024; // 4 MB chunks
+
+function getAuthHeaders(extra?: Record<string, string>): Record<string, string> {
+  const token = getCachedDriveAccessToken();
+  return {
+    ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    ...(extra || {}),
+  };
+}
 
 async function handleJsonResponse<T>(res: Response): Promise<T> {
   const rawText = await res.text();
@@ -27,11 +49,11 @@ async function handleJsonResponse<T>(res: Response): Promise<T> {
         message = data.error;
       }
     } catch {
-      // Non-JSON response from proxy/server
+      // Non-JSON response
     }
     if (!message) {
       if (res.status === 413) {
-        message = 'حجم الطلب يتجاوز الحد المسموح به في الشبكة، يرجى إعادة المحاولة.';
+        message = 'حجم الطلب يتجاوز الحد المسموح به، يرجى إعادة المحاولة.';
       } else if (res.status === 502 || res.status === 504) {
         message = 'انتهت مهلة الاتصال بالخادم أثناء معالجة الملف، يرجى المحاولة مرة أخرى.';
       } else {
@@ -43,23 +65,93 @@ async function handleJsonResponse<T>(res: Response): Promise<T> {
   return JSON.parse(rawText) as T;
 }
 
-export async function fetchWorkspace(): Promise<WorkspaceSnapshot> {
-  const res = await fetch('/api/workspace', { cache: 'no-store' });
-  return handleJsonResponse<WorkspaceSnapshot>(res);
+export async function syncDriveWorkspaceApi(params: {
+  rootFolderId: string;
+  previousChangeToken?: string;
+  existingFiles: OrganizedFile[];
+  tombstones: DeletedTombstoneEntry[];
+  preferGitHubActions?: boolean;
+}): Promise<DriveSyncResponse> {
+  const res = await fetch('/api/drive/sync', {
+    method: 'POST',
+    headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify(params),
+  });
+  return handleJsonResponse<DriveSyncResponse>(res);
 }
 
-async function uploadSingleFileChunked(
+export async function createDriveFolderApi(
+  name: string,
+  parentFolderId: string
+): Promise<DriveFolderItem> {
+  const res = await fetch('/api/drive/folders', {
+    method: 'POST',
+    headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify({ name, parentFolderId }),
+  });
+  return handleJsonResponse<DriveFolderItem>(res);
+}
+
+export async function renameOrMoveDriveFileApi(
+  driveFileId: string,
+  updates: {
+    fileId: string;
+    newName?: string;
+    addParentId?: string;
+    removeParentId?: string;
+    nextFolderName?: string;
+  }
+): Promise<{ ok: boolean; finalName: string; folderName: string }> {
+  const res = await fetch(`/api/drive/files/${encodeURIComponent(driveFileId)}`, {
+    method: 'PATCH',
+    headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify(updates),
+  });
+  return handleJsonResponse<{ ok: boolean; finalName: string; folderName: string }>(res);
+}
+
+export async function deleteDriveFileApi(
+  driveFileId: string,
+  fileId: string
+): Promise<{ ok: boolean }> {
+  const res = await fetch(
+    `/api/drive/files/${encodeURIComponent(driveFileId)}?fileId=${encodeURIComponent(fileId)}`,
+    {
+      method: 'DELETE',
+      headers: getAuthHeaders(),
+    }
+  );
+  return handleJsonResponse<{ ok: boolean }>(res);
+}
+
+export async function uploadSingleFileToDriveChunked(
   file: File,
   options: {
     fileIndex: number;
     totalFiles: number;
+    rootFolderId: string;
     targetFolder?: string;
-    batchId: string;
-    resetBatchReport: boolean;
+    knownFolders: DriveFolderItem[];
+    existingFiles: OrganizedFile[];
+    preferGitHubActions?: boolean;
     onProgress?: (info: UploadProgressInfo) => void;
   }
-): Promise<{ workspace: WorkspaceSnapshot; item: BatchReportItem }> {
-  const { fileIndex, totalFiles, targetFolder, batchId, resetBatchReport, onProgress } = options;
+): Promise<{
+  file?: OrganizedFile;
+  createdFolder?: DriveFolderItem;
+  duplicate?: DeletedDuplicateEntry;
+  item: BatchReportItem;
+}> {
+  const {
+    fileIndex,
+    totalFiles,
+    rootFolderId,
+    targetFolder,
+    knownFolders,
+    existingFiles,
+    preferGitHubActions,
+    onProgress,
+  } = options;
   const totalChunks = Math.max(1, Math.ceil(file.size / CHUNK_SIZE));
 
   onProgress?.({
@@ -72,7 +164,7 @@ async function uploadSingleFileChunked(
 
   const initRes = await fetch('/api/uploads/init', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify({
       fileName: file.name,
       totalSize: file.size,
@@ -97,6 +189,7 @@ async function uploadSingleFileChunked(
 
         const chunkRes = await fetch('/api/uploads/chunk', {
           method: 'POST',
+          headers: getAuthHeaders(),
           body: fd,
         });
         await handleJsonResponse<{ ok: boolean }>(chunkRes);
@@ -106,9 +199,7 @@ async function uploadSingleFileChunked(
         lastErr = err;
       }
     }
-    if (lastErr) {
-      throw lastErr;
-    }
+    if (lastErr) throw lastErr;
 
     onProgress?.({
       fileIndex: fileIndex + 1,
@@ -127,138 +218,210 @@ async function uploadSingleFileChunked(
     phase: 'processing',
   });
 
-  const completeRes = await fetch('/api/uploads/complete', {
+  const completeRes = await fetch('/api/drive/upload-complete', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify({
       uploadId,
+      rootFolderId,
       originalName: file.name,
       mimeType: file.type || 'application/octet-stream',
       targetFolder: targetFolder && targetFolder !== 'AUTO' ? targetFolder : 'AUTO',
-      batchId,
-      resetBatchReport,
-      fileIndex,
+      knownFolders,
+      existingFiles,
+      preferGitHubActions: preferGitHubActions !== false,
     }),
   });
 
-  return handleJsonResponse<{ workspace: WorkspaceSnapshot; item: BatchReportItem }>(completeRes);
+  return handleJsonResponse<{
+    file?: OrganizedFile;
+    createdFolder?: DriveFolderItem;
+    duplicate?: DeletedDuplicateEntry;
+    item: BatchReportItem;
+  }>(completeRes);
 }
 
-export async function uploadAndOrganizeFiles(
-  files: File[],
-  targetFolder?: string,
-  callbacks?: {
-    onProgress?: (info: UploadProgressInfo) => void;
-    onFileComplete?: (workspace: WorkspaceSnapshot, completedIndex: number) => void;
-  }
-): Promise<WorkspaceSnapshot> {
-  if (files.length === 0) {
-    throw new Error('يرجى اختيار ملف واحد على الأقل.');
-  }
-
-  const batchId = `batch-${Date.now()}`;
-  let latestWorkspace: WorkspaceSnapshot | null = null;
-
-  for (let i = 0; i < files.length; i++) {
-    const result = await uploadSingleFileChunked(files[i], {
-      fileIndex: i,
-      totalFiles: files.length,
-      targetFolder,
-      batchId,
-      resetBatchReport: i === 0,
-      onProgress: callbacks?.onProgress,
-    });
-    latestWorkspace = result.workspace;
-    callbacks?.onFileComplete?.(result.workspace, i);
-  }
-
-  if (!latestWorkspace) {
-    return fetchWorkspace();
-  }
-  return latestWorkspace;
+export function getFilePreviewUrl(file: OrganizedFile): string {
+  const driveId = file.driveFileId || file.id;
+  const params = new URLSearchParams({
+    mimeType: file.mimeType || 'application/octet-stream',
+    name: file.finalName || 'file',
+  });
+  return `/api/drive/preview/${encodeURIComponent(driveId)}?${params.toString()}`;
 }
 
-export async function createFolder(name: string): Promise<WorkspaceSnapshot> {
-  const res = await fetch('/api/folders', {
+export function getFileDownloadUrl(file: OrganizedFile): string {
+  const driveId = file.driveFileId || file.id;
+  const params = new URLSearchParams({
+    mimeType: file.mimeType || 'application/octet-stream',
+    name: file.finalName || 'file',
+  });
+  return `/api/drive/download/${encodeURIComponent(driveId)}?${params.toString()}`;
+}
+
+export async function fetchDriveBlobObjectUrl(
+  file: OrganizedFile,
+  mode: 'preview' | 'download' = 'preview'
+): Promise<string> {
+  const url = mode === 'download' ? getFileDownloadUrl(file) : getFilePreviewUrl(file);
+  const res = await fetch(url, {
+    headers: getAuthHeaders(),
+  });
+  if (!res.ok) {
+    throw new Error('تعذر جلب الملف من Google Drive.');
+  }
+  const blob = await res.blob();
+  return URL.createObjectURL(blob);
+}
+
+export async function triggerAuthenticatedFileDownload(file: OrganizedFile): Promise<void> {
+  const objectUrl = await fetchDriveBlobObjectUrl(file, 'download');
+  try {
+    const a = document.createElement('a');
+    a.href = objectUrl;
+    a.download = file.finalName || 'file';
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+  } finally {
+    window.setTimeout(() => URL.revokeObjectURL(objectUrl), 15000);
+  }
+}
+
+export async function triggerZipArchiveDownload(
+  files: OrganizedFile[],
+  archiveName: string
+): Promise<void> {
+  const res = await fetch('/api/drive/zip', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ name }),
+    headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify({
+      archiveName,
+      files: files.map((f) => ({
+        driveFileId: f.driveFileId || f.id,
+        finalName: f.finalName,
+        folderName: f.folderName,
+        mimeType: f.mimeType,
+      })),
+    }),
   });
-  return handleJsonResponse<WorkspaceSnapshot>(res);
-}
-
-export async function updateOrganizedFile(
-  id: string,
-  updates: { finalName?: string; folderName?: string }
-): Promise<WorkspaceSnapshot> {
-  const res = await fetch(`/api/files/${encodeURIComponent(id)}`, {
-    method: 'PATCH',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(updates),
-  });
-  return handleJsonResponse<WorkspaceSnapshot>(res);
-}
-
-export async function deleteOrganizedFile(id: string): Promise<WorkspaceSnapshot> {
-  const res = await fetch(`/api/files/${encodeURIComponent(id)}`, {
-    method: 'DELETE',
-  });
-  return handleJsonResponse<WorkspaceSnapshot>(res);
-}
-
-export function getFileDownloadUrl(fileId: string): string {
-  return `/api/download/file/${encodeURIComponent(fileId)}`;
-}
-
-export function getFilePreviewUrl(fileId: string): string {
-  return `/api/preview/file/${encodeURIComponent(fileId)}`;
+  if (!res.ok) {
+    throw new Error('تعذر إنشاء الأرشيف المضغوط.');
+  }
+  const blob = await res.blob();
+  const objectUrl = URL.createObjectURL(blob);
+  try {
+    const a = document.createElement('a');
+    a.href = objectUrl;
+    a.download = `${archiveName}.zip`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+  } finally {
+    window.setTimeout(() => URL.revokeObjectURL(objectUrl), 15000);
+  }
 }
 
 export async function fetchFilePreviewText(
-  fileId: string
+  file: OrganizedFile
 ): Promise<{ text: string; truncated: boolean }> {
-  const res = await fetch(`/api/preview/text/${encodeURIComponent(fileId)}`);
+  const driveId = file.driveFileId || file.id;
+  const params = new URLSearchParams({
+    mimeType: file.mimeType || 'application/octet-stream',
+    name: file.finalName || 'file',
+  });
+  const res = await fetch(`/api/drive/preview-text/${encodeURIComponent(driveId)}?${params.toString()}`, {
+    headers: getAuthHeaders(),
+  });
   return handleJsonResponse<{ text: string; truncated: boolean }>(res);
 }
 
-export function getFolderZipDownloadUrl(folderName: string): string {
-  return `/api/download/folder/${encodeURIComponent(folderName)}`;
-}
-
-export function getAllFoldersZipDownloadUrl(): string {
-  return '/api/download/all';
-}
-
-export async function runSmartAudit(): Promise<SmartAuditResponse> {
-  const res = await fetch('/api/smart-audit', {
-    method: 'POST',
+export async function fetchAnalysisStatus(): Promise<AiScanStatus> {
+  const res = await fetch('/api/analysis/status', {
+    cache: 'no-store',
+    headers: getAuthHeaders(),
   });
-  return handleJsonResponse<SmartAuditResponse>(res);
-}
-
-export async function fetchAiStatus(): Promise<AiScanStatus> {
-  const res = await fetch('/api/ai/status', { cache: 'no-store' });
   return handleJsonResponse<AiScanStatus>(res);
 }
 
-export async function triggerAiSync(force = false): Promise<AiScanStatus> {
-  const res = await fetch('/api/ai/sync', {
+export async function enqueueAnalysisFiles(
+  files: OrganizedFile[],
+  preferGitHubActions = true
+): Promise<{ engine: 'local' | 'github_actions'; queuedCount: number; status: AiScanStatus }> {
+  const res = await fetch('/api/analysis/enqueue', {
+    method: 'POST',
+    headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify({
+      preferGitHubActions,
+      files: files.map((f) => ({
+        fileId: f.id,
+        driveFileId: f.driveFileId || f.id,
+        fileName: f.finalName,
+        folderName: f.folderName,
+        mimeType: f.mimeType,
+        sizeBytes: f.sizeBytes,
+        sha256: f.sha256 || f.md5Checksum || f.id,
+      })),
+    }),
+  });
+  return handleJsonResponse<{ engine: 'local' | 'github_actions'; queuedCount: number; status: AiScanStatus }>(
+    res
+  );
+}
+
+export async function syncKnowledgeRecordsToServer(files: OrganizedFile[]): Promise<AiScanStatus> {
+  const res = await fetch('/api/ai/sync-records', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ force }),
+    body: JSON.stringify({
+      entries: files.map((f) => ({
+        file: {
+          id: f.id,
+          driveFileId: f.driveFileId || f.id,
+          originalName: f.originalName,
+          finalName: f.finalName,
+          folderId: f.folderId,
+          folderName: f.folderName,
+          sizeBytes: f.sizeBytes,
+          mimeType: f.mimeType,
+          sha256: f.sha256 || f.md5Checksum || f.id,
+          md5Checksum: f.md5Checksum,
+          driveModifiedTime: f.driveModifiedTime,
+          namingStatus: f.namingStatus,
+          summary: f.summary,
+          classificationReason: f.classificationReason,
+          analysisStatus: f.analysisStatus,
+          analysisProgress: f.analysisProgress,
+          analysisEngine: f.analysisEngine,
+          addedAt: f.addedAt,
+          batchId: f.batchId,
+        },
+        knowledge: {
+          aiSummary: f.aiSummary || f.summary,
+          extractedTitle: f.extractedTitle || f.finalName,
+          keyIdeas: f.keyIdeas || [],
+          keywords: f.keywords || [],
+          folderComparison: f.folderComparison || '',
+          searchableExcerpt: f.searchableExcerpt || '',
+          pageCount: f.pageCount || 0,
+          pagesRead: f.pagesRead || 0,
+          analyzed: f.analysisStatus === 'completed',
+        },
+      })),
+    }),
   });
   return handleJsonResponse<AiScanStatus>(res);
 }
 
 export async function askLocalAi(
-  query: string,
+  queryText: string,
   folderFilter?: string
 ): Promise<AiQueryResponse> {
   const res = await fetch('/api/ai/ask', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
-      query,
+      query: queryText,
       folderFilter: folderFilter && folderFilter !== 'ALL' ? folderFilter : undefined,
       limit: 8,
     }),
@@ -269,4 +432,24 @@ export async function askLocalAi(
 export async function fetchFileKnowledge(fileId: string): Promise<AiFileKnowledge> {
   const res = await fetch(`/api/ai/knowledge/${encodeURIComponent(fileId)}`);
   return handleJsonResponse<AiFileKnowledge>(res);
+}
+
+export async function fetchGitHubConfig(): Promise<GitHubConfigPublicInfo> {
+  const res = await fetch('/api/github/config', { cache: 'no-store' });
+  return handleJsonResponse<GitHubConfigPublicInfo>(res);
+}
+
+export async function saveGitHubConfig(config: {
+  owner?: string;
+  repo?: string;
+  workflow?: string;
+  token?: string;
+  publicAppUrl?: string;
+}): Promise<GitHubConfigPublicInfo> {
+  const res = await fetch('/api/github/config', {
+    method: 'POST',
+    headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify(config),
+  });
+  return handleJsonResponse<GitHubConfigPublicInfo>(res);
 }

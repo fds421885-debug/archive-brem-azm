@@ -1,0 +1,184 @@
+name: Analyze Google Drive Books Batch
+
+on:
+  workflow_dispatch:
+    inputs:
+      batch_json:
+        description: 'JSON array of files in this free-tier batch (max 4-5 files)'
+        required: true
+        type: string
+      callback_url:
+        description: 'App callback URL for completed book summaries'
+        required: true
+        type: string
+      progress_url:
+        description: 'App URL for live per-file progress notifications'
+        required: false
+        type: string
+      callback_token:
+        description: 'Signed HMAC callback token'
+        required: true
+        type: string
+      batch_label:
+        description: 'Batch identifier'
+        required: false
+        type: string
+
+concurrency:
+  group: drive-book-batch-${{ github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  analyze-books:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Install PDF & Arabic/English OCR tools
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y tesseract-ocr tesseract-ocr-ara tesseract-ocr-eng
+          python3 -m pip install --upgrade pip
+          python3 -m pip install pymupdf pytesseract pillow requests
+
+      - name: Download, read, OCR, summarize, and push each book back
+        env:
+          BATCH_JSON: ${{ inputs.batch_json }}
+          CALLBACK_URL: ${{ inputs.callback_url }}
+          PROGRESS_URL: ${{ inputs.progress_url }}
+          CALLBACK_TOKEN: ${{ inputs.callback_token }}
+        run: |
+          python3 - << 'PYEOF'
+          import json, os, re, tempfile, requests, fitz, pytesseract
+          from PIL import Image
+          import io
+          from collections import Counter
+
+          batch = json.loads(os.environ["BATCH_JSON"])
+          callback_url = os.environ["CALLBACK_URL"]
+          progress_url = os.environ.get("PROGRESS_URL", "")
+          token = os.environ["CALLBACK_TOKEN"]
+          headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+
+          STOPWORDS = {
+              "في", "من", "على", "إلى", "الى", "عن", "مع", "بين", "حتى", "أن", "إن", "كان",
+              "هذا", "هذه", "التي", "الذي", "ما", "كل", "بعض", "جميع", "أو", "ثم", "هو", "هي"
+          }
+
+          def post_progress(file_id, progress, stage, pages_read=0, total_pages=0):
+              if not progress_url:
+                  return
+              try:
+                  requests.post(progress_url, headers=headers, json={
+                      "fileId": file_id,
+                      "progress": progress,
+                      "stage": stage,
+                      "pagesRead": pages_read,
+                      "totalPages": total_pages,
+                  }, timeout=10)
+              except Exception:
+                  pass
+
+          for item in batch:
+              file_id = item["fileId"]
+              drive_id = item["driveFileId"]
+              file_name = item["fileName"]
+              folder_name = item.get("folderName", "")
+              mime_type = item.get("mimeType", "")
+              worker_url = item["workerUrl"]
+
+              post_progress(file_id, 30, "GitHub Actions: جاري تنزيل الكتاب...")
+              r = requests.get(worker_url, stream=True, timeout=120)
+              if r.status_code != 200:
+                  continue
+
+              suffix = os.path.splitext(file_name)[1] or ".pdf"
+              with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
+                  for chunk in r.iter_content(chunk_size=1024 * 256):
+                      if chunk:
+                          tmp.write(chunk)
+                  tmp_path = tmp.name
+
+              extracted_text = ""
+              page_count = 1
+              pages_read = 1
+              ocr_used = False
+              extracted_title = os.path.splitext(file_name)[0]
+
+              try:
+                  if suffix.lower() == ".pdf" or "pdf" in mime_type:
+                      doc = fitz.open(tmp_path)
+                      page_count = len(doc)
+                      max_pages = min(page_count, 50)
+                      pages_read = max_pages
+                      chunks = []
+
+                      for idx in range(max_pages):
+                          page = doc[idx]
+                          txt = page.get_text("text").strip()
+                          if len(txt) < 30 and idx < 12:
+                              pix = page.get_pixmap(dpi=160)
+                              img = Image.open(io.BytesIO(pix.tobytes("png")))
+                              txt = pytesseract.image_to_string(img, lang="ara+eng").strip()
+                              ocr_used = True
+                          if txt:
+                              chunks.append(f"[صفحة {idx+1}] {txt}")
+                          if (idx + 1) % 5 == 0 or idx == max_pages - 1:
+                              pct = 35 + int(((idx + 1) / max(max_pages, 1)) * 50)
+                              post_progress(
+                                  file_id,
+                                  pct,
+                                  f"GitHub Actions: قراءة صفحة {idx+1} من {max_pages}...",
+                                  idx + 1,
+                                  page_count,
+                              )
+                      extracted_text = "\n".join(chunks)[:120000]
+                      meta_title = (doc.metadata or {}).get("title", "").strip()
+                      if len(meta_title) >= 4:
+                          extracted_title = meta_title
+                      doc.close()
+                  elif mime_type.startswith("image/"):
+                      img = Image.open(tmp_path)
+                      extracted_text = pytesseract.image_to_string(img, lang="ara+eng").strip()
+                      ocr_used = True
+                  else:
+                      with open(tmp_path, "r", encoding="utf-8", errors="ignore") as f:
+                          extracted_text = f.read(120000)
+              finally:
+                  if os.path.exists(tmp_path):
+                      os.remove(tmp_path)
+
+              post_progress(file_id, 92, "GitHub Actions: صياغة الملخص وحفظ النتائج...", pages_read, page_count)
+
+              clean_lines = [
+                  re.sub(r"\s+", " ", re.sub(r"\[صفحة \d+\]\s*", "", ln)).strip()
+                  for ln in re.split(r"[\r\n.!؟؛]+", extracted_text)
+              ]
+              key_ideas = [ln for ln in clean_lines if 18 <= len(ln) <= 180][:6]
+              words = [
+                  w for w in re.findall(r"[\u0600-\u06FFa-zA-Z0-9]{3,}", extracted_text)
+                  if w not in STOPWORDS
+              ]
+              keywords = [w for w, _ in Counter(words).most_common(18)]
+
+              if key_ideas:
+                  ai_summary = f"مستند بعنوان «{extracted_title}» ضمن مجلد «{folder_name}» (تم تحليله عبر GitHub Actions - {pages_read}/{page_count} صفحة). يركز على: {' — '.join(key_ideas[:4])}."
+              elif extracted_text.strip():
+                  snippet = re.sub(r"\s+", " ", extracted_text).strip()[:260]
+                  ai_summary = f"ملف بعنوان «{extracted_title}» في مجلد «{folder_name}» (GitHub Actions): {snippet}..."
+              else:
+                  ai_summary = f"ملف بعنوان «{extracted_title}» مصنّف في مجلد «{folder_name}»."
+
+              requests.post(callback_url, headers=headers, json={
+                  "fileId": file_id,
+                  "driveFileId": drive_id,
+                  "summary": ai_summary,
+                  "aiSummary": ai_summary,
+                  "extractedTitle": extracted_title,
+                  "keyIdeas": key_ideas,
+                  "keywords": keywords,
+                  "searchableExcerpt": extracted_text[:28000],
+                  "pageCount": page_count,
+                  "pagesRead": pages_read,
+                  "ocrUsed": ocr_used,
+              }, timeout=30)
+          PYEOF
