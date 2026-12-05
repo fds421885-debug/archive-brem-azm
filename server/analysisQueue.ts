@@ -82,6 +82,8 @@ export class AnalysisQueueManager {
   private pendingQueue: PendingQueueItem[] = [];
   private activeTaskId: string | null = null;
   private isPumping = false;
+  private isTransitioning = false;
+  private transitionTimer: ReturnType<typeof setTimeout> | null = null;
   private queueGeneration = 0;
   private remoteWatchdog: { fileId: string; timer: ReturnType<typeof setTimeout>; accessToken?: string } | null = null;
 
@@ -171,7 +173,7 @@ export class AnalysisQueueManager {
   }
 
   public hasPendingOrActiveWork(): boolean {
-    return Boolean(this.activeTaskId) || this.pendingQueue.length > 0;
+    return Boolean(this.activeTaskId) || this.isTransitioning || this.pendingQueue.length > 0;
   }
 
   public signWorkerToken(subject: string, ttlSeconds = 3600): string {
@@ -279,6 +281,7 @@ export class AnalysisQueueManager {
     const clearedQueueCount = this.pendingQueue.length + (this.activeTaskId ? 1 : 0);
     this.pendingQueue = [];
     this.clearRemoteWatchdog();
+    this.clearTransitionTimer();
     this.activeTaskId = null;
     this.isPumping = false;
     this.tasks.clear();
@@ -287,6 +290,33 @@ export class AnalysisQueueManager {
     const cancelledGitHubRuns = await this.cancelActiveGitHubRuns().catch(() => 0);
 
     return { clearedQueueCount, cancelledGitHubRuns };
+  }
+
+  private clearTransitionTimer(): void {
+    if (this.transitionTimer) {
+      clearTimeout(this.transitionTimer);
+      this.transitionTimer = null;
+    }
+    this.isTransitioning = false;
+  }
+
+  private scheduleNextSequentialStep(myGeneration: number): void {
+    if (myGeneration !== this.queueGeneration) return;
+    if (this.pendingQueue.length === 0) {
+      this.clearTransitionTimer();
+      return;
+    }
+    this.clearTransitionTimer();
+    this.isTransitioning = true;
+    this.transitionTimer = setTimeout(() => {
+      this.transitionTimer = null;
+      this.isTransitioning = false;
+      if (myGeneration !== this.queueGeneration) return;
+      this.pumpSequentialQueue();
+    }, 1150);
+    if (typeof this.transitionTimer.unref === 'function') {
+      this.transitionTimer.unref();
+    }
   }
 
   public async enqueueFiles(params: {
@@ -375,7 +405,7 @@ export class AnalysisQueueManager {
   }
 
   private pumpSequentialQueue(): void {
-    if (this.isPumping || this.activeTaskId || this.pendingQueue.length === 0) {
+    if (this.isPumping || this.isTransitioning || this.activeTaskId || this.pendingQueue.length === 0) {
       return;
     }
 
@@ -474,7 +504,11 @@ export class AnalysisQueueManager {
       if (this.activeTaskId === task.fileId) {
         this.activeTaskId = null;
       }
-      this.pumpSequentialQueue();
+      if (task.status === 'completed' && this.pendingQueue.length > 0) {
+        this.scheduleNextSequentialStep(myGeneration);
+      } else {
+        this.pumpSequentialQueue();
+      }
     }
   }
 
@@ -673,8 +707,13 @@ export class AnalysisQueueManager {
 
     this.clearRemoteWatchdog(payload.fileId);
     if (this.activeTaskId === payload.fileId) {
+      const gen = this.queueGeneration;
       this.activeTaskId = null;
-      this.pumpSequentialQueue();
+      if (this.pendingQueue.length > 0) {
+        this.scheduleNextSequentialStep(gen);
+      } else {
+        this.pumpSequentialQueue();
+      }
     }
 
     return task || null;

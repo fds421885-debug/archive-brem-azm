@@ -14,9 +14,11 @@ interface LiveSyncNotificationBarProps {
   onDismissTask: (fileId: string) => void;
 }
 
-function getStageDisplay(task: LiveFileProgressTask): string {
+function getStageDisplay(task: LiveFileProgressTask, hasNextInQueue: boolean): string {
   if (task.status === 'completed') {
-    return 'اكتمل الفهم والتلخيص والحفظ بنجاح ✓';
+    return hasNextInQueue
+      ? 'تم الفهم والحفظ في قاعدة البيانات — جاري الانتقال للملف التالي'
+      : 'تم الفهم والتلخيص والحفظ في قاعدة البيانات';
   }
   if (task.status === 'failed') {
     return task.errorMessage || 'تعذر إكمال التحليل';
@@ -51,13 +53,16 @@ export const LiveSyncNotificationBar: React.FC<LiveSyncNotificationBarProps> = (
   const currentActiveTask = tasks.find(
     (t) => t.status === 'analyzing' || t.status === 'downloading' || t.status === 'queued'
   );
+  const hasCelebrationDone = activeCount === 0 && completedCount > 0;
   const overallPercent = currentActiveTask
     ? Math.max(4, currentActiveTask.progress || 0)
-    : tasks.length > 0
-      ? Math.round(tasks.reduce((sum, t) => sum + (t.progress || 0), 0) / tasks.length)
-      : isSyncingDrive || queuedRemaining > 0
-        ? 20
-        : 100;
+    : hasCelebrationDone
+      ? 100
+      : tasks.length > 0
+        ? Math.round(tasks.reduce((sum, t) => sum + (t.progress || 0), 0) / tasks.length)
+        : isSyncingDrive || queuedRemaining > 0
+          ? 20
+          : 100;
 
   return (
     <MotionConfig reducedMotion="user">
@@ -133,11 +138,17 @@ export const LiveSyncNotificationBar: React.FC<LiveSyncNotificationBarProps> = (
                         ? syncStatusText
                         : activeCount > 0
                           ? 'جاري قراءة وتلخيص الملف الحالي...'
-                          : queuedRemaining > 0
-                            ? 'جاري تجهيز الملف التالي بالترتيب...'
-                            : 'اكتملت معالجة الملف وحُفظ في قاعدة البيانات'}
+                          : completedCount > 0 && queuedRemaining > 0
+                            ? 'تم إنجاز الملف ✓ — ينتقل الآن للملف التالي...'
+                            : queuedRemaining > 0
+                              ? 'جاري تجهيز الملف التالي بالترتيب...'
+                              : 'تم إنجاز الملف وحُفظ في قاعدة البيانات ✓'}
                     </span>
-                    <span className="font-mono tabular-nums text-[11px] font-semibold text-blue-700">
+                    <span
+                      className={`font-mono tabular-nums text-[11px] font-semibold ${
+                        hasCelebrationDone ? 'text-emerald-700' : 'text-blue-700'
+                      }`}
+                    >
                       {overallPercent}%
                     </span>
                   </div>
@@ -228,9 +239,9 @@ export const LiveSyncNotificationBar: React.FC<LiveSyncNotificationBarProps> = (
                             layout: { type: 'spring', stiffness: 420, damping: 32 },
                             duration: 0.28,
                           }}
-                          className={`rounded-xl border px-3 py-2 transition-colors ${
+                          className={`rounded-xl border px-3 py-2.5 transition-colors ${
                             isDone
-                              ? 'bg-emerald-50/95 border-emerald-300'
+                              ? 'bg-gradient-to-l from-emerald-50 via-emerald-50/95 to-teal-50/80 border-emerald-400 shadow-sm shadow-emerald-500/15'
                               : isFailed
                                 ? 'bg-red-50/90 border-red-200'
                                 : 'bg-white border-slate-200'
@@ -240,25 +251,33 @@ export const LiveSyncNotificationBar: React.FC<LiveSyncNotificationBarProps> = (
                             <div className="flex items-center gap-2.5 min-w-0 flex-1">
                               {/* Animated Status Glyph */}
                               {isDone ? (
-                                <motion.div
-                                  initial={{ scale: 0.4, rotate: -20 }}
-                                  animate={{ scale: 1, rotate: 0 }}
-                                  transition={{ type: 'spring', stiffness: 500, damping: 20 }}
-                                  className="w-6 h-6 rounded-md bg-emerald-600 text-white flex items-center justify-center shrink-0 shadow-sm"
-                                >
-                                  <svg className="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none">
-                                    <motion.path
-                                      d="M5 13l4 4L19 7"
-                                      stroke="currentColor"
-                                      strokeWidth={2.8}
-                                      strokeLinecap="round"
-                                      strokeLinejoin="round"
-                                      initial={{ pathLength: 0 }}
-                                      animate={{ pathLength: 1 }}
-                                      transition={{ duration: 0.32, ease: 'easeOut' }}
-                                    />
-                                  </svg>
-                                </motion.div>
+                                <div className="relative w-7 h-7 flex items-center justify-center shrink-0">
+                                  <motion.span
+                                    initial={{ scale: 0.7, opacity: 0.75 }}
+                                    animate={{ scale: 1.65, opacity: 0 }}
+                                    transition={{ duration: 0.7, ease: 'easeOut' }}
+                                    className="absolute inset-0 rounded-lg bg-emerald-400"
+                                  />
+                                  <motion.div
+                                    initial={{ scale: 0.4, rotate: -18 }}
+                                    animate={{ scale: [0.4, 1.14, 1], rotate: 0 }}
+                                    transition={{ duration: 0.42, ease: 'easeOut' }}
+                                    className="relative w-7 h-7 rounded-lg bg-emerald-600 text-white flex items-center justify-center shadow-sm"
+                                  >
+                                    <svg className="w-4 h-4" viewBox="0 0 24 24" fill="none">
+                                      <motion.path
+                                        d="M5 13l4 4L19 7"
+                                        stroke="currentColor"
+                                        strokeWidth={2.8}
+                                        strokeLinecap="round"
+                                        strokeLinejoin="round"
+                                        initial={{ pathLength: 0 }}
+                                        animate={{ pathLength: 1 }}
+                                        transition={{ duration: 0.34, ease: 'easeOut' }}
+                                      />
+                                    </svg>
+                                  </motion.div>
+                                </div>
                               ) : isFailed ? (
                                 <div className="w-6 h-6 rounded-md bg-red-100 text-red-700 flex items-center justify-center shrink-0">
                                   <X className="w-3.5 h-3.5" />
@@ -318,7 +337,7 @@ export const LiveSyncNotificationBar: React.FC<LiveSyncNotificationBarProps> = (
                                 <div
                                   className={`text-[11px] truncate mt-0.5 ${
                                     isDone
-                                      ? 'text-emerald-800 font-medium'
+                                      ? 'text-emerald-800 font-semibold'
                                       : isFailed
                                         ? 'text-red-700'
                                         : isNearDone
@@ -326,12 +345,22 @@ export const LiveSyncNotificationBar: React.FC<LiveSyncNotificationBarProps> = (
                                           : 'text-slate-500'
                                   }`}
                                 >
-                                  {getStageDisplay(task)}
+                                  {getStageDisplay(task, queuedRemaining > 0)}
                                 </div>
                               </div>
                             </div>
 
                             <div className="flex items-center gap-2 shrink-0">
+                              {isDone && (
+                                <motion.span
+                                  initial={{ opacity: 0, scale: 0.55 }}
+                                  animate={{ opacity: 1, scale: 1 }}
+                                  transition={{ type: 'spring', stiffness: 480, damping: 20 }}
+                                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-600 text-white text-[11px] font-bold shadow-xs"
+                                >
+                                  تم ✓
+                                </motion.span>
+                              )}
                               <span
                                 className={`text-xs font-mono tabular-nums font-semibold ${
                                   isDone
@@ -361,7 +390,7 @@ export const LiveSyncNotificationBar: React.FC<LiveSyncNotificationBarProps> = (
                             <motion.div
                               className={`h-full rounded-sm relative overflow-hidden ${
                                 isDone
-                                  ? 'bg-emerald-500'
+                                  ? 'bg-gradient-to-l from-emerald-500 to-teal-500'
                                   : isFailed
                                     ? 'bg-red-500'
                                     : isNearDone
@@ -372,13 +401,13 @@ export const LiveSyncNotificationBar: React.FC<LiveSyncNotificationBarProps> = (
                               animate={{ width: `${Math.max(4, task.progress)}%` }}
                               transition={{ duration: 0.4, ease: 'easeOut' }}
                             >
-                              {!isDone && !isFailed && (
+                              {!isFailed && (
                                 <motion.div
                                   className="absolute inset-0 bg-gradient-to-r from-transparent via-white/45 to-transparent"
                                   animate={{ x: ['-100%', '100%'] }}
                                   transition={{
-                                    repeat: Infinity,
-                                    duration: 1.3,
+                                    repeat: isDone ? 1 : Infinity,
+                                    duration: isDone ? 0.65 : 1.3,
                                     ease: 'linear',
                                   }}
                                 />

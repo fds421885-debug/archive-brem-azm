@@ -174,9 +174,10 @@ export default function App() {
   const dismissedTasksRef = useRef<Set<string>>(new Set());
   const removalTimersRef = useRef<Map<string, number>>(new Map());
   const autoEnqueuedRef = useRef<Set<string>>(new Set());
-  const autoAnalysisPausedRef = useRef<boolean>(
-    typeof window !== 'undefined' && window.sessionStorage.getItem('curriculum_analysis_paused') === '1'
+  const [isAnalysisPaused, setIsAnalysisPaused] = useState<boolean>(
+    () => typeof window !== 'undefined' && window.sessionStorage.getItem('curriculum_analysis_paused') === '1'
   );
+  const autoAnalysisPausedRef = useRef<boolean>(isAnalysisPaused);
   const syncingLockRef = useRef(false);
 
   useEffect(() => {
@@ -342,13 +343,13 @@ export default function App() {
           }
         }
 
-        // Keep completed checkmark visible briefly (950ms), then clear cleanly as next file advances
+        // Keep completed checkmark ("تم ✓") visible cleanly before transitioning to next file
         if (!removalTimersRef.current.has(task.fileId)) {
           const timerId = window.setTimeout(() => {
             dismissedTasksRef.current.add(task.fileId);
             setVisibleTasks((prev) => prev.filter((t) => t.fileId !== task.fileId));
             removalTimersRef.current.delete(task.fileId);
-          }, 950);
+          }, 1050);
           removalTimersRef.current.set(task.fileId, timerId);
         }
       } else if (task.status === 'queued' || task.status === 'downloading' || task.status === 'analyzing') {
@@ -404,7 +405,7 @@ export default function App() {
     }
 
     poll();
-    const timer = window.setInterval(poll, 700);
+    const timer = window.setInterval(poll, 450);
     return () => {
       active = false;
       window.clearInterval(timer);
@@ -432,6 +433,7 @@ export default function App() {
       syncingLockRef.current = true;
       if (userInitiated) {
         autoAnalysisPausedRef.current = false;
+        setIsAnalysisPaused(false);
         if (typeof window !== 'undefined') {
           window.sessionStorage.removeItem('curriculum_analysis_paused');
         }
@@ -729,6 +731,7 @@ export default function App() {
     }
 
     autoAnalysisPausedRef.current = false;
+    setIsAnalysisPaused(false);
     if (typeof window !== 'undefined') {
       window.sessionStorage.removeItem('curriculum_analysis_paused');
     }
@@ -919,6 +922,7 @@ export default function App() {
   const handleTriggerAiSync = async (forceAll = false) => {
     setAiError(null);
     autoAnalysisPausedRef.current = false;
+    setIsAnalysisPaused(false);
     if (typeof window !== 'undefined') {
       window.sessionStorage.removeItem('curriculum_analysis_paused');
     }
@@ -927,7 +931,7 @@ export default function App() {
     const targets = forceAll || pending.length === 0 ? files : pending;
     if (targets.length === 0) return;
     try {
-      const res = await enqueueAnalysisFiles(targets, true);
+      const res = await enqueueAnalysisFiles(targets, true, forceAll);
       syncTasksFromStatus(res.status);
     } catch (err) {
       setAiError(err instanceof Error ? err.message : 'تعذر تشغيل فحص وتلخيص الكتب.');
@@ -938,6 +942,7 @@ export default function App() {
     if (isStoppingAll) return;
     setIsStoppingAll(true);
     autoAnalysisPausedRef.current = true;
+    setIsAnalysisPaused(true);
     if (typeof window !== 'undefined') {
       window.sessionStorage.setItem('curriculum_analysis_paused', '1');
     }
@@ -1508,6 +1513,7 @@ export default function App() {
                 queryResponse={aiQueryResponse}
                 aiError={aiError}
                 isStopping={isStoppingAll}
+                isPaused={isAnalysisPaused}
                 onAsk={handleAskLocalAi}
                 onClearResults={() => setAiQueryResponse(null)}
                 onSyncNow={(force) => void handleTriggerAiSync(Boolean(force))}

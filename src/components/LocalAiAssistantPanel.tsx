@@ -5,6 +5,7 @@ import {
   Eye,
   Folder,
   Loader2,
+  Play,
   RefreshCw,
   Search,
   Sparkles,
@@ -20,6 +21,7 @@ interface LocalAiAssistantPanelProps {
   queryResponse: AiQueryResponse | null;
   aiError: string | null;
   isStopping?: boolean;
+  isPaused?: boolean;
   onAsk: (query: string, folderFilter: string) => void;
   onClearResults: () => void;
   onSyncNow: (force?: boolean) => void;
@@ -50,6 +52,7 @@ export const LocalAiAssistantPanel: React.FC<LocalAiAssistantPanelProps> = ({
   queryResponse,
   aiError,
   isStopping = false,
+  isPaused = false,
   onAsk,
   onClearResults,
   onSyncNow,
@@ -131,15 +134,25 @@ export const LocalAiAssistantPanel: React.FC<LocalAiAssistantPanelProps> = ({
               type="button"
               onClick={() => onSyncNow(pendingCount === 0)}
               disabled={isScanning}
-              title="استكمال قراءة وتلخيص الملفات غير المكتملة"
-              className="inline-flex items-center gap-1.5 px-3 py-2 sm:py-1.5 text-xs font-medium text-slate-700 bg-slate-50 border border-slate-200 rounded-lg hover:bg-slate-100 disabled:opacity-60 transition-colors cursor-pointer whitespace-nowrap"
+              title="استكمال قراءة وتلخيص الملفات المتبقية من حيث توقف"
+              className={`inline-flex items-center gap-1.5 px-3 py-2 sm:py-1.5 text-xs rounded-lg disabled:opacity-60 transition-colors cursor-pointer whitespace-nowrap border ${
+                !isScanning && pendingCount > 0
+                  ? 'font-semibold text-white bg-blue-600 border-blue-600 hover:bg-blue-700 shadow-xs'
+                  : 'font-medium text-slate-700 bg-slate-50 border-slate-200 hover:bg-slate-100'
+              }`}
             >
-              <RefreshCw className={`w-3.5 h-3.5 ${isScanning ? 'animate-spin text-blue-600' : ''}`} />
+              {!isScanning && pendingCount > 0 ? (
+                <Play className="w-3.5 h-3.5 fill-current" />
+              ) : (
+                <RefreshCw className={`w-3.5 h-3.5 ${isScanning ? 'animate-spin text-blue-600' : ''}`} />
+              )}
               <span>
                 {isScanning
                   ? 'جاري الفهم...'
                   : pendingCount > 0
-                    ? `إكمال تلخيص المتبقي (${pendingCount})`
+                    ? isPaused
+                      ? `متابعة من حيث توقف (متبقي ${pendingCount})`
+                      : `إكمال تلخيص المتبقي (${pendingCount})`
                     : 'إعادة فحص الكتب'}
               </span>
             </button>

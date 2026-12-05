@@ -356,13 +356,15 @@ export async function fetchAnalysisStatus(): Promise<AiScanStatus> {
 
 export async function enqueueAnalysisFiles(
   files: OrganizedFile[],
-  preferGitHubActions = true
+  preferGitHubActions = true,
+  force = false
 ): Promise<{ engine: 'local' | 'github_actions'; queuedCount: number; status: AiScanStatus }> {
   const res = await fetch('/api/analysis/enqueue', {
     method: 'POST',
     headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify({
       preferGitHubActions,
+      force,
       files: files.map((f) => ({
         fileId: f.id,
         driveFileId: f.driveFileId || f.id,

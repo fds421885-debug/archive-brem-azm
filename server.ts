@@ -826,12 +826,28 @@ async function startServer() {
           );
 
           const nextFinalName = nameChanged ? rf.name : existing.finalName;
+          const diskKnowledge = localAiEngine.getFileKnowledge(existing.id);
+          const hasDiskKnowledge = Boolean(
+            diskKnowledge &&
+              !diskKnowledge.needsDeepScan &&
+              diskKnowledge.aiSummary &&
+              !isGenericSummary(diskKnowledge.aiSummary) &&
+              diskKnowledge.extractedTitle !== rf.driveFileId
+          );
           const hasCompleteKnowledge =
-            existing.analysisStatus === 'completed' &&
-            Boolean(existing.aiSummary) &&
-            !isGenericSummary(existing.aiSummary) &&
-            existing.extractedTitle !== rf.driveFileId &&
-            !contentChanged;
+            !contentChanged &&
+            ((existing.analysisStatus === 'completed' &&
+              Boolean(existing.aiSummary) &&
+              !isGenericSummary(existing.aiSummary) &&
+              existing.extractedTitle !== rf.driveFileId) ||
+              hasDiskKnowledge);
+
+          const resolvedAiSummary =
+            existing.aiSummary && !isGenericSummary(existing.aiSummary)
+              ? existing.aiSummary
+              : hasDiskKnowledge
+                ? diskKnowledge!.aiSummary
+                : existing.aiSummary;
 
           const summaryHasStaleId =
             !existing.summary ||
@@ -843,8 +859,8 @@ async function startServer() {
             (folderChanged && existing.classificationReason.startsWith('مستورد تلقائياً من مجلد'));
 
           const nextSummary = summaryHasStaleId
-            ? hasCompleteKnowledge && existing.aiSummary
-              ? existing.aiSummary
+            ? hasCompleteKnowledge && resolvedAiSummary
+              ? resolvedAiSummary
               : `تمت مزامنة «${nextFinalName}» من Google Drive وجارٍ قراءته وتلخيصه...`
             : existing.summary;
           const nextClassificationReason = reasonHasStaleId
@@ -887,6 +903,21 @@ async function startServer() {
             driveModifiedTime: rf.modifiedTime,
             summary: nextSummary,
             classificationReason: nextClassificationReason,
+            aiSummary: resolvedAiSummary,
+            extractedTitle:
+              existing.extractedTitle && existing.extractedTitle !== rf.driveFileId
+                ? existing.extractedTitle
+                : diskKnowledge?.extractedTitle || existing.extractedTitle,
+            keyIdeas:
+              existing.keyIdeas && existing.keyIdeas.length > 0
+                ? existing.keyIdeas
+                : diskKnowledge?.keyIdeas,
+            keywords:
+              existing.keywords && existing.keywords.length > 0
+                ? existing.keywords
+                : diskKnowledge?.keywords,
+            pageCount: existing.pageCount || diskKnowledge?.pageCount || 0,
+            pagesRead: existing.pagesRead || diskKnowledge?.pagesRead || 0,
             analysisStatus: hasCompleteKnowledge ? 'completed' : 'queued',
             analysisProgress: hasCompleteKnowledge ? 100 : 5,
           };
@@ -1682,6 +1713,7 @@ async function startServer() {
     try {
       const accessToken = extractBearerToken(req);
       const preferGitHubActions = req.body?.preferGitHubActions !== false;
+      const force = req.body?.force === true;
       const files: Array<{
         fileId: string;
         driveFileId: string;
@@ -1692,7 +1724,18 @@ async function startServer() {
         sha256: string;
       }> = Array.isArray(req.body?.files) ? req.body.files : [];
 
+      const pendingFiles: typeof files = [];
+
       for (const f of files) {
+        const diskKnowledge = localAiEngine.getFileKnowledge(f.fileId);
+        const hasCompletedDisk = Boolean(
+          diskKnowledge &&
+            !diskKnowledge.needsDeepScan &&
+            diskKnowledge.aiSummary &&
+            !isGenericSummary(diskKnowledge.aiSummary) &&
+            diskKnowledge.extractedTitle !== f.driveFileId
+        );
+
         if (!syncedFilesMap.has(f.fileId)) {
           syncedFilesMap.set(f.fileId, {
             id: f.fileId,
@@ -1705,20 +1748,30 @@ async function startServer() {
             mimeType: f.mimeType,
             sha256: f.sha256 || f.driveFileId,
             namingStatus: 'kept_original_name',
-            summary: '',
+            summary: hasCompletedDisk ? diskKnowledge!.aiSummary : '',
             classificationReason: '',
-            analysisStatus: 'queued',
-            analysisProgress: 5,
+            aiSummary: hasCompletedDisk ? diskKnowledge!.aiSummary : undefined,
+            extractedTitle: hasCompletedDisk ? diskKnowledge!.extractedTitle : undefined,
+            keyIdeas: hasCompletedDisk ? diskKnowledge!.keyIdeas : undefined,
+            keywords: hasCompletedDisk ? diskKnowledge!.keywords : undefined,
+            pageCount: hasCompletedDisk ? diskKnowledge!.pageCount : 0,
+            pagesRead: hasCompletedDisk ? diskKnowledge!.pagesRead : 0,
+            analysisStatus: hasCompletedDisk && !force ? 'completed' : 'queued',
+            analysisProgress: hasCompletedDisk && !force ? 100 : 5,
             analysisEngine: 'local',
             addedAt: new Date().toISOString(),
             batchId: 'enqueue',
           });
         }
+
+        if (force || !hasCompletedDisk) {
+          pendingFiles.push(f);
+        }
       }
 
       const appBaseUrl = getSafeAppBaseUrl(req);
       const result = await analysisQueue.enqueueFiles({
-        files,
+        files: pendingFiles,
         accessToken,
         preferGitHubActions,
         appBaseUrl,
