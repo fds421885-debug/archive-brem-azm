@@ -80,6 +80,7 @@ export async function syncDriveWorkspaceApi(params: {
   tombstones: DeletedTombstoneEntry[];
   preferGitHubActions?: boolean;
   isPublicRepo?: boolean;
+  skipAutoAnalysis?: boolean;
 }): Promise<DriveSyncResponse> {
   const res = await fetch('/api/drive/sync', {
     method: 'POST',
@@ -376,6 +377,24 @@ export async function enqueueAnalysisFiles(
   return handleJsonResponse<{ engine: 'local' | 'github_actions'; queuedCount: number; status: AiScanStatus }>(
     res
   );
+}
+
+export async function stopAllAnalysisApi(): Promise<{
+  ok: boolean;
+  clearedQueueCount: number;
+  cancelledGitHubRuns: number;
+  status: AiScanStatus;
+}> {
+  const res = await fetch('/api/analysis/stop', {
+    method: 'POST',
+    headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+  });
+  return handleJsonResponse<{
+    ok: boolean;
+    clearedQueueCount: number;
+    cancelledGitHubRuns: number;
+    status: AiScanStatus;
+  }>(res);
 }
 
 export async function syncKnowledgeRecordsToServer(

@@ -63,6 +63,7 @@ import {
   type GitHubConfigPublicInfo,
   renameOrMoveDriveFileApi,
   saveGitHubConfig,
+  stopAllAnalysisApi,
   syncDriveWorkspaceApi,
   syncKnowledgeRecordsToServer,
   triggerAuthenticatedFileDownload,
@@ -157,6 +158,7 @@ export default function App() {
   // AI Knowledge Base & Live Animated Progress Tasks
   const [aiStatus, setAiStatus] = useState<AiScanStatus | null>(null);
   const [visibleTasks, setVisibleTasks] = useState<LiveFileProgressTask[]>([]);
+  const [isStoppingAll, setIsStoppingAll] = useState(false);
   const [isQueryingAi, setIsQueryingAi] = useState(false);
   const [aiQueryResponse, setAiQueryResponse] = useState<AiQueryResponse | null>(null);
   const [aiError, setAiError] = useState<string | null>(null);
@@ -171,6 +173,9 @@ export default function App() {
   const dismissedTasksRef = useRef<Set<string>>(new Set());
   const removalTimersRef = useRef<Map<string, number>>(new Map());
   const autoEnqueuedRef = useRef<Set<string>>(new Set());
+  const autoAnalysisPausedRef = useRef<boolean>(
+    typeof window !== 'undefined' && window.sessionStorage.getItem('curriculum_analysis_paused') === '1'
+  );
   const syncingLockRef = useRef(false);
 
   useEffect(() => {
@@ -253,8 +258,9 @@ export default function App() {
       .catch(() => {});
   }, [linkedRepo?.id, knowledgeSyncKey]);
 
-  // Auto-enqueue any unanalyzed files present in Firestore (e.g. from another user's sync or fresh reload)
+  // Auto-enqueue any unanalyzed files present in Firestore (unless user explicitly stopped)
   useEffect(() => {
+    if (autoAnalysisPausedRef.current) return;
     if (!linkedRepo?.id || files.length === 0) return;
     const unanalyzed = files.filter(
       (f) =>
@@ -404,7 +410,8 @@ export default function App() {
       targetDriveFolderId?: string,
       previousToken?: string,
       quiet = false,
-      forcePublicFlag?: boolean
+      forcePublicFlag?: boolean,
+      userInitiated = false
     ) => {
       const repoId = targetRepoId || linkedRepoRef.current?.id;
       const rootDriveId = targetDriveFolderId || linkedRepoRef.current?.driveFolderId;
@@ -415,6 +422,12 @@ export default function App() {
       }
 
       syncingLockRef.current = true;
+      if (userInitiated) {
+        autoAnalysisPausedRef.current = false;
+        if (typeof window !== 'undefined') {
+          window.sessionStorage.removeItem('curriculum_analysis_paused');
+        }
+      }
       if (!quiet) {
         setIsSyncingDrive(true);
         setSyncStatusText('جاري فحص التغييرات والمزامنة مع Google Drive...');
@@ -429,6 +442,7 @@ export default function App() {
           tombstones: tombstonesRef.current,
           preferGitHubActions: true,
           isPublicRepo,
+          skipAutoAnalysis: !userInitiated && autoAnalysisPausedRef.current,
         });
 
         const tombstoneSet = new Set(tombstonesRef.current.map((t) => t.driveFileId));
@@ -627,7 +641,7 @@ export default function App() {
       if (gh) setGithubInfo(gh);
     }
 
-    await runTwoWayDriveSync(repoId, params.folderId, '', false, params.isPublic);
+    await runTwoWayDriveSync(repoId, params.folderId, '', false, params.isPublic, true);
   };
 
   const handleSaveGitHubOnly = async (config: {
@@ -669,6 +683,10 @@ export default function App() {
       return;
     }
 
+    autoAnalysisPausedRef.current = false;
+    if (typeof window !== 'undefined') {
+      window.sessionStorage.removeItem('curriculum_analysis_paused');
+    }
     setIsProcessingBatch(true);
     setUploadProgress(null);
     setErrorMessage(null);
@@ -853,10 +871,15 @@ export default function App() {
     }
   };
 
-  const handleTriggerAiSync = async () => {
+  const handleTriggerAiSync = async (forceAll = false) => {
     setAiError(null);
+    autoAnalysisPausedRef.current = false;
+    if (typeof window !== 'undefined') {
+      window.sessionStorage.removeItem('curriculum_analysis_paused');
+    }
+    autoEnqueuedRef.current.clear();
     const pending = files.filter((f) => f.analysisStatus !== 'completed' || !f.aiSummary);
-    const targets = pending.length > 0 ? pending : files;
+    const targets = forceAll || pending.length === 0 ? files : pending;
     if (targets.length === 0) return;
     try {
       const res = await enqueueAnalysisFiles(targets, true);
@@ -865,6 +888,47 @@ export default function App() {
       setAiError(err instanceof Error ? err.message : 'تعذر تشغيل فحص وتلخيص الكتب.');
     }
   };
+
+  const handleStopAllProcesses = useCallback(async () => {
+    if (isStoppingAll) return;
+    setIsStoppingAll(true);
+    autoAnalysisPausedRef.current = true;
+    if (typeof window !== 'undefined') {
+      window.sessionStorage.setItem('curriculum_analysis_paused', '1');
+    }
+
+    // Clear all local removal timers & UI task cards right away
+    for (const timerId of removalTimersRef.current.values()) {
+      window.clearTimeout(timerId);
+    }
+    removalTimersRef.current.clear();
+    setVisibleTasks([]);
+    setIsSyncingDrive(false);
+    setSyncStatusText(null);
+    setIsProcessingBatch(false);
+    setUploadProgress(null);
+
+    try {
+      const res = await stopAllAnalysisApi();
+      setAiStatus(res.status);
+      setFiles((prev) =>
+        prev.map((f) =>
+          f.analysisStatus === 'downloading' || f.analysisStatus === 'analyzing'
+            ? {
+                ...f,
+                analysisStatus: 'queued',
+                analysisProgress: 0,
+                analysisStage: 'متوقف — جاهز للبدء من جديد',
+              }
+            : f
+        )
+      );
+    } catch (err) {
+      presentError(err, 'تعذر إيقاف العمليات الجارية.');
+    } finally {
+      setIsStoppingAll(false);
+    }
+  }, [isStoppingAll, presentError]);
 
   const handleDownloadFolderZip = async (folderName: string) => {
     if (downloadingZip) return;
@@ -901,6 +965,8 @@ export default function App() {
         isSyncingDrive={isSyncingDrive}
         syncStatusText={syncStatusText}
         githubConfigured={Boolean(aiStatus?.githubConfigured || githubInfo?.configured)}
+        isStopping={isStoppingAll}
+        onStopAll={() => void handleStopAllProcesses()}
         onDismissTask={(fileId) => {
           dismissedTasksRef.current.add(fileId);
           setVisibleTasks((prev) => prev.filter((t) => t.fileId !== fileId));
@@ -928,7 +994,7 @@ export default function App() {
                   type="button"
                   onClick={() =>
                     driveToken || linkedRepo.isPublic
-                      ? void runTwoWayDriveSync()
+                      ? void runTwoWayDriveSync(undefined, undefined, undefined, false, undefined, true)
                       : setDriveModalOpen(true)
                   }
                   disabled={isSyncingDrive}
@@ -997,7 +1063,7 @@ export default function App() {
                 type="button"
                 onClick={() =>
                   driveToken || linkedRepo.isPublic
-                    ? void runTwoWayDriveSync()
+                    ? void runTwoWayDriveSync(undefined, undefined, undefined, false, undefined, true)
                     : setDriveModalOpen(true)
                 }
                 disabled={isSyncingDrive}
@@ -1396,9 +1462,11 @@ export default function App() {
                 isQuerying={isQueryingAi}
                 queryResponse={aiQueryResponse}
                 aiError={aiError}
+                isStopping={isStoppingAll}
                 onAsk={handleAskLocalAi}
                 onClearResults={() => setAiQueryResponse(null)}
-                onSyncNow={handleTriggerAiSync}
+                onSyncNow={(force) => void handleTriggerAiSync(Boolean(force))}
+                onStopScan={() => void handleStopAllProcesses()}
                 onPreviewFile={(fileId) => setPreviewFileId(fileId)}
                 onDownloadFile={(fileId) => {
                   const target = files.find((f) => f.id === fileId);

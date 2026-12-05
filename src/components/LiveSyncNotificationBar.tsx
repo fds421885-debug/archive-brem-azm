@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { AnimatePresence, MotionConfig, motion } from 'motion/react';
-import { ChevronDown, ChevronUp, Cpu, GitBranch, Sparkles, X } from 'lucide-react';
+import { ChevronDown, ChevronUp, Cpu, GitBranch, Sparkles, Square, X } from 'lucide-react';
 import type { LiveFileProgressTask } from '../types/organizer';
 
 interface LiveSyncNotificationBarProps {
@@ -9,6 +9,8 @@ interface LiveSyncNotificationBarProps {
   isSyncingDrive: boolean;
   syncStatusText: string | null;
   githubConfigured: boolean;
+  isStopping?: boolean;
+  onStopAll?: () => void;
   onDismissTask: (fileId: string) => void;
 }
 
@@ -33,6 +35,8 @@ export const LiveSyncNotificationBar: React.FC<LiveSyncNotificationBarProps> = (
   isSyncingDrive,
   syncStatusText,
   githubConfigured,
+  isStopping = false,
+  onStopAll,
   onDismissTask,
 }) => {
   const [collapsed, setCollapsed] = useState(false);
@@ -161,20 +165,35 @@ export const LiveSyncNotificationBar: React.FC<LiveSyncNotificationBarProps> = (
                 </div>
               </div>
 
-              {tasks.length > 0 && (
-                <button
-                  type="button"
-                  onClick={() => setCollapsed((v) => !v)}
-                  className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium text-slate-600 hover:text-slate-900 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors cursor-pointer shrink-0 whitespace-nowrap"
-                >
-                  <span>{collapsed ? 'عرض التفاصيل' : 'طي'}</span>
-                  {collapsed ? (
-                    <ChevronDown className="w-3.5 h-3.5" />
-                  ) : (
-                    <ChevronUp className="w-3.5 h-3.5" />
-                  )}
-                </button>
-              )}
+              <div className="flex items-center gap-1.5 shrink-0">
+                {onStopAll && (activeCount > 0 || queuedRemaining > 0 || isSyncingDrive) && (
+                  <button
+                    type="button"
+                    onClick={onStopAll}
+                    disabled={isStopping}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold text-red-700 hover:text-white bg-red-50 hover:bg-red-600 border border-red-200 hover:border-red-600 rounded-lg transition-colors cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                    title="إيقاف جميع العمليات الجارية الآن"
+                  >
+                    <Square className="w-3 h-3 fill-current" />
+                    <span>{isStopping ? 'جاري الإيقاف...' : 'إيقاف'}</span>
+                  </button>
+                )}
+
+                {tasks.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setCollapsed((v) => !v)}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium text-slate-600 hover:text-slate-900 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors cursor-pointer whitespace-nowrap"
+                  >
+                    <span>{collapsed ? 'عرض التفاصيل' : 'طي'}</span>
+                    {collapsed ? (
+                      <ChevronDown className="w-3.5 h-3.5" />
+                    ) : (
+                      <ChevronUp className="w-3.5 h-3.5" />
+                    )}
+                  </button>
+                )}
+              </div>
             </div>
 
             {/* Per-File Animated Queue Rows */}

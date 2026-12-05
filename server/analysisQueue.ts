@@ -2,6 +2,7 @@ import crypto from 'crypto';
 import fs from 'fs';
 import { downloadDriveFileToCache, getDriveBlobCachePath, isValidDriveId } from './driveSync.ts';
 import type { AiFileRecordInput, LocalAiKnowledgeEngine } from './localAi.ts';
+import { releaseOcrWorker } from './localOcr.ts';
 
 export type AnalysisStatus = 'queued' | 'downloading' | 'analyzing' | 'completed' | 'failed';
 export type AnalysisEngine = 'local' | 'github_actions';
@@ -80,6 +81,7 @@ export class AnalysisQueueManager {
   private pendingQueue: PendingQueueItem[] = [];
   private activeTaskId: string | null = null;
   private isPumping = false;
+  private queueGeneration = 0;
   private remoteWatchdog: { fileId: string; timer: ReturnType<typeof setTimeout>; accessToken?: string } | null = null;
 
   private blobsDir: string;
@@ -225,6 +227,67 @@ export class AnalysisQueueManager {
     }
   }
 
+  public async cancelActiveGitHubRuns(): Promise<number> {
+    if (!this.isGitHubConfigured()) return 0;
+    let cancelledCount = 0;
+    try {
+      const listUrl = `https://api.github.com/repos/${encodeURIComponent(this.runtimeGitHub.owner)}/${encodeURIComponent(this.runtimeGitHub.repo)}/actions/workflows/${encodeURIComponent(this.runtimeGitHub.workflow)}/runs?per_page=20`;
+      const res = await fetch(listUrl, {
+        headers: {
+          Authorization: `Bearer ${this.runtimeGitHub.token}`,
+          Accept: 'application/vnd.github+json',
+          'X-GitHub-Api-Version': '2022-11-28',
+        },
+      });
+      if (!res.ok) return 0;
+
+      const data = (await res.json()) as {
+        workflow_runs?: Array<{
+          id: number;
+          status: string;
+        }>;
+      };
+
+      const activeStatuses = new Set(['queued', 'in_progress', 'waiting', 'pending', 'requested']);
+      const running = (data.workflow_runs || []).filter((r) => activeStatuses.has(r.status));
+
+      for (const run of running) {
+        const cancelUrl = `https://api.github.com/repos/${encodeURIComponent(this.runtimeGitHub.owner)}/${encodeURIComponent(this.runtimeGitHub.repo)}/actions/runs/${run.id}/cancel`;
+        const cancelRes = await fetch(cancelUrl, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${this.runtimeGitHub.token}`,
+            Accept: 'application/vnd.github+json',
+            'X-GitHub-Api-Version': '2022-11-28',
+          },
+        }).catch(() => null);
+        if (cancelRes && (cancelRes.ok || cancelRes.status === 202)) {
+          cancelledCount += 1;
+        }
+      }
+
+      await this.refreshGitHubRuns().catch(() => []);
+    } catch {
+      // ignore GitHub API errors during stop
+    }
+    return cancelledCount;
+  }
+
+  public async stopAllProcesses(): Promise<{ clearedQueueCount: number; cancelledGitHubRuns: number }> {
+    this.queueGeneration += 1;
+    const clearedQueueCount = this.pendingQueue.length + (this.activeTaskId ? 1 : 0);
+    this.pendingQueue = [];
+    this.clearRemoteWatchdog();
+    this.activeTaskId = null;
+    this.isPumping = false;
+    this.tasks.clear();
+
+    await releaseOcrWorker().catch(() => {});
+    const cancelledGitHubRuns = await this.cancelActiveGitHubRuns().catch(() => 0);
+
+    return { clearedQueueCount, cancelledGitHubRuns };
+  }
+
   public async enqueueFiles(params: {
     files: QueuedAnalysisFileInput[];
     accessToken?: string;
@@ -344,18 +407,22 @@ export class AnalysisQueueManager {
       updatedAt: Date.now(),
     };
 
+    const myGeneration = this.queueGeneration;
     this.tasks.set(task.fileId, task);
     this.activeTaskId = task.fileId;
     this.isPumping = false;
 
-    void this.executeSingleItem(head, task, useGitHub);
+    void this.executeSingleItem(head, task, useGitHub, myGeneration);
   }
 
   private async executeSingleItem(
     item: PendingQueueItem,
     task: LiveTaskRecord,
-    useGitHub: boolean
+    useGitHub: boolean,
+    myGeneration: number
   ): Promise<void> {
+    if (myGeneration !== this.queueGeneration) return;
+
     if (useGitHub) {
       const baseUrl = (this.runtimeGitHub.publicAppUrl || item.appBaseUrl || '').replace(/\/$/, '');
       try {
@@ -368,10 +435,12 @@ export class AnalysisQueueManager {
           }).catch(() => null);
         }
 
+        if (myGeneration !== this.queueGeneration) return;
+
         const totalQueueEstimate = 1 + this.pendingQueue.length;
         await this.dispatchGitHubBatch([task], baseUrl, 1, totalQueueEstimate);
 
-        if (this.activeTaskId !== task.fileId) return;
+        if (myGeneration !== this.queueGeneration || this.activeTaskId !== task.fileId) return;
         task.status = 'analyzing';
         task.progress = 24;
         task.stage = 'قيد القراءة والتلخيص داخل GitHub Actions...';
@@ -380,6 +449,7 @@ export class AnalysisQueueManager {
         void this.refreshGitHubRuns();
         return;
       } catch (err) {
+        if (myGeneration !== this.queueGeneration) return;
         console.warn('GitHub Actions single-file dispatch failed, running locally:', err);
         task.engine = 'local';
         task.stage = 'جاري التحليل المحلي السريع...';
@@ -387,13 +457,18 @@ export class AnalysisQueueManager {
       }
     }
 
-    await this.finishItemLocally(task, item.accessToken);
+    await this.finishItemLocally(task, item.accessToken, myGeneration);
   }
 
-  private async finishItemLocally(task: LiveTaskRecord, accessToken?: string): Promise<void> {
+  private async finishItemLocally(
+    task: LiveTaskRecord,
+    accessToken?: string,
+    myGeneration = this.queueGeneration
+  ): Promise<void> {
     try {
-      await this.runLocalAnalysis(task, accessToken);
+      await this.runLocalAnalysis(task, accessToken, myGeneration);
     } finally {
+      if (myGeneration !== this.queueGeneration) return;
       this.clearRemoteWatchdog(task.fileId);
       if (this.activeTaskId === task.fileId) {
         this.activeTaskId = null;
@@ -592,8 +667,13 @@ export class AnalysisQueueManager {
     return task || null;
   }
 
-  private async runLocalAnalysis(task: LiveTaskRecord, accessToken?: string): Promise<void> {
+  private async runLocalAnalysis(
+    task: LiveTaskRecord,
+    accessToken?: string,
+    myGeneration = this.queueGeneration
+  ): Promise<void> {
     try {
+      if (myGeneration !== this.queueGeneration) return;
       task.status = 'downloading';
       task.progress = 14;
       task.stage = 'جاري جلب الملف من Google Drive...';
@@ -613,6 +693,8 @@ export class AnalysisQueueManager {
           });
         }
       }
+
+      if (myGeneration !== this.queueGeneration) return;
 
       if (!filePath || !fs.existsSync(filePath)) {
         task.status = 'failed';
@@ -647,6 +729,7 @@ export class AnalysisQueueManager {
         filePath,
         allFiles: allFiles.length > 0 ? allFiles : [fileInput],
         onProgress: (prog, stage, pagesRead, totalPages) => {
+          if (myGeneration !== this.queueGeneration) return;
           task.progress = Math.min(99, Math.max(task.progress, prog));
           task.stage = stage;
           if (pagesRead > 0) task.pagesRead = pagesRead;
@@ -654,6 +737,8 @@ export class AnalysisQueueManager {
           task.updatedAt = Date.now();
         },
       });
+
+      if (myGeneration !== this.queueGeneration) return;
 
       task.status = 'completed';
       task.progress = 100;
@@ -676,6 +761,7 @@ export class AnalysisQueueManager {
 
       this.onTaskCompleted?.(task);
     } catch (err) {
+      if (myGeneration !== this.queueGeneration) return;
       task.status = 'failed';
       task.stage = 'تعذر إكمال التحليل';
       task.errorMessage = err instanceof Error ? err.message : 'خطأ غير متوقع';

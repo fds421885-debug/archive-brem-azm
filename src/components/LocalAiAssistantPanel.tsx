@@ -8,6 +8,7 @@ import {
   RefreshCw,
   Search,
   Sparkles,
+  Square,
   X,
 } from 'lucide-react';
 import { AiQueryResponse, AiScanStatus } from '../types/organizer';
@@ -18,9 +19,11 @@ interface LocalAiAssistantPanelProps {
   isQuerying: boolean;
   queryResponse: AiQueryResponse | null;
   aiError: string | null;
+  isStopping?: boolean;
   onAsk: (query: string, folderFilter: string) => void;
   onClearResults: () => void;
   onSyncNow: (force?: boolean) => void;
+  onStopScan?: () => void;
   onPreviewFile: (fileId: string) => void;
   onDownloadFile: (fileId: string) => void;
   onOpenFolder: (folderName: string) => void;
@@ -46,9 +49,11 @@ export const LocalAiAssistantPanel: React.FC<LocalAiAssistantPanelProps> = ({
   isQuerying,
   queryResponse,
   aiError,
+  isStopping = false,
   onAsk,
   onClearResults,
   onSyncNow,
+  onStopScan,
   onPreviewFile,
   onDownloadFile,
   onOpenFolder,
@@ -107,6 +112,18 @@ export const LocalAiAssistantPanel: React.FC<LocalAiAssistantPanelProps> = ({
                 </span>
               )}
             </span>
+          )}
+
+          {isScanning && onStopScan && (
+            <button
+              type="button"
+              onClick={onStopScan}
+              disabled={isStopping}
+              className="inline-flex items-center gap-1.5 px-3 py-2 sm:py-1.5 text-xs font-semibold text-red-700 bg-red-50 border border-red-200 rounded-lg hover:bg-red-600 hover:text-white hover:border-red-600 disabled:opacity-50 transition-colors cursor-pointer whitespace-nowrap"
+            >
+              <Square className="w-3 h-3 fill-current" />
+              <span>{isStopping ? 'جاري الإيقاف...' : 'إيقاف الفحص'}</span>
+            </button>
           )}
 
           {totalFiles > 0 && (

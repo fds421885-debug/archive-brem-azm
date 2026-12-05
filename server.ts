@@ -724,6 +724,7 @@ async function startServer() {
           : '';
       const preferGitHubActions = req.body?.preferGitHubActions !== false;
       const isPublicRepo = req.body?.isPublicRepo === true;
+      const skipAutoAnalysis = req.body?.skipAutoAnalysis === true;
 
       if (!isValidDriveId(rootFolderId)) {
         res.status(400).json({ error: 'معرف مجلد Google Drive غير صالح.' });
@@ -931,12 +932,14 @@ async function startServer() {
       localAiEngine.syncInMemoryIndex(Array.from(syncedFilesMap.values()));
 
       const appBaseUrl = getSafeAppBaseUrl(req);
-      const enqueueResult = await analysisQueue.enqueueFiles({
-        files: filesToAnalyze,
-        accessToken,
-        preferGitHubActions,
-        appBaseUrl,
-      });
+      const enqueueResult = skipAutoAnalysis
+        ? { engine: 'local' as const, queuedCount: 0, dispatchedBatches: 0 }
+        : await analysisQueue.enqueueFiles({
+            files: filesToAnalyze,
+            accessToken,
+            preferGitHubActions,
+            appBaseUrl,
+          });
 
       res.json({
         repository: {
@@ -1681,6 +1684,41 @@ async function startServer() {
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'تعذر جدولة قراءة الملفات.';
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  app.post('/api/analysis/stop', async (_req, res) => {
+    try {
+      const stopResult = await analysisQueue.stopAllProcesses();
+
+      for (const [id, rec] of syncedFilesMap.entries()) {
+        if (rec.analysisStatus === 'downloading' || rec.analysisStatus === 'analyzing') {
+          syncedFilesMap.set(id, {
+            ...rec,
+            analysisStatus: 'queued',
+            analysisProgress: 0,
+            analysisStage: 'متوقف — جاهز للبدء من جديد',
+          });
+        }
+      }
+
+      const ghInfo = analysisQueue.getGitHubPublicInfo();
+      res.json({
+        ok: true,
+        ...stopResult,
+        status: {
+          ...localAiEngine.getStatus(Array.from(syncedFilesMap.values())),
+          isScanning: false,
+          queuedRemaining: 0,
+          activeTasks: [],
+          githubConfigured: ghInfo.configured,
+          githubBatchSize: ghInfo.batchSize,
+          activeWorkflowRuns: ghInfo.activeRuns,
+        },
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'تعذر إيقاف العمليات الجارية.';
       res.status(500).json({ error: msg });
     }
   });
