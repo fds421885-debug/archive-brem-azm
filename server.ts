@@ -7,8 +7,13 @@ import multer from 'multer';
 import os from 'os';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { ensureBlobHydrated } from './server/lfsHydrate.ts';
-import { isGenericSummary, LocalAiKnowledgeEngine } from './server/localAi.ts';
+import { ensureBlobHydrated, readLfsPointerIfPointerFile } from './server/lfsHydrate.ts';
+import { isGenericSummary, LocalAiKnowledgeEngine, normalizeArabicForSearch } from './server/localAi.ts';
+import {
+  extractPdfPagesWithOcr,
+  extractTextFromImageFile,
+  isImageExtensionOrMime,
+} from './server/localOcr.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -120,6 +125,11 @@ interface LocalFileAnalysis {
   duplicateOfExistingFileId: string | null;
   duplicateReason: string;
   contentHash?: string;
+  extractedText?: string;
+  pageCount?: number;
+  pagesRead?: number;
+  ocrUsed?: boolean;
+  ocrConfidence?: number;
 }
 
 interface SmartAuditReport {
@@ -1151,6 +1161,10 @@ function runSmartStorageAudit(state: WorkspaceState): {
   const diskByHash = new Map<string, { fullPath: string; relToIncoming: string | null; sizeBytes: number }>();
   for (const fullPath of candidateDiskFiles) {
     try {
+      // Never import raw Git LFS pointer files as standalone documents
+      if (readLfsPointerIfPointerFile(fullPath)) {
+        continue;
+      }
       const { sha256, sizeBytes } = computeFileSha256(fullPath);
       if (!diskByHash.has(sha256)) {
         const relToIncoming = fullPath.startsWith(incomingRoot + path.sep)
@@ -1169,6 +1183,26 @@ function runSmartStorageAudit(state: WorkspaceState): {
   let cleanedOrphanBlobs = 0;
   let missingCount = 0;
   let stateChanged = false;
+
+  // Clean up any legacy bogus file-audit-* entries that came from Git LFS pointers or already-seeded assets
+  const seededDiskNames = new Set(['.pdf_92a1f8c2']);
+  const init1 = state.files.find((f) => f.id === 'file-init-1');
+  const auditDotPdf = state.files.find((f) => f.id.startsWith('file-audit-') && f.originalName === '.pdf_92a1f8c2');
+  if (init1 && auditDotPdf && !fs.existsSync(getBlobPath(init1.sha256)) && fs.existsSync(getBlobPath(auditDotPdf.sha256))) {
+    init1.sha256 = auditDotPdf.sha256;
+    init1.sizeBytes = auditDotPdf.sizeBytes;
+    stateChanged = true;
+  }
+  const beforeLen = state.files.length;
+  state.files = state.files.filter((f) => {
+    if (!f.id.startsWith('file-audit-')) return true;
+    if (f.sizeBytes <= 512) return false;
+    if (seededDiskNames.has(f.originalName) && init1) return false;
+    return true;
+  });
+  if (state.files.length !== beforeLen) {
+    stateChanged = true;
+  }
 
   // 1. Verify every organized file's blob exists inside storage/blobs/
   for (const file of state.files) {
@@ -1585,27 +1619,56 @@ async function extractPdfTextLocally(params: {
   filePath?: string;
   sizeBytes: number;
 }): Promise<{ text: string; title: string; pageCount: number }> {
-  if (params.sizeBytes > 50 * 1024 * 1024) {
-    return { text: '', title: '', pageCount: 0 };
-  }
-  let rawBuf = params.buffer;
-  if (!rawBuf && params.filePath && fs.existsSync(params.filePath)) {
-    rawBuf = fs.readFileSync(params.filePath);
-  }
-  if (!rawBuf) {
-    return { text: '', title: '', pageCount: 0 };
-  }
-
   let loadingTask: { promise: Promise<any>; destroy: () => Promise<void> } | null = null;
   let doc: any = null;
+  let fd: number | null = null;
   try {
     const pdfjs = await import('pdfjs-dist/legacy/build/pdf.mjs');
-    loadingTask = pdfjs.getDocument({
-      data: new Uint8Array(rawBuf),
-      verbosity: 0,
-      disableFontFace: true,
-      useSystemFonts: true,
-    });
+    if (params.buffer) {
+      loadingTask = pdfjs.getDocument({
+        data: new Uint8Array(params.buffer),
+        verbosity: 0,
+        disableFontFace: true,
+        useSystemFonts: true,
+      });
+    } else if (params.filePath && fs.existsSync(params.filePath)) {
+      const totalSize = fs.statSync(params.filePath).size;
+      if (totalSize <= 10 * 1024 * 1024) {
+        const rawBuf = fs.readFileSync(params.filePath);
+        loadingTask = pdfjs.getDocument({
+          data: new Uint8Array(rawBuf),
+          verbosity: 0,
+          disableFontFace: true,
+          useSystemFonts: true,
+        });
+      } else {
+        fd = fs.openSync(params.filePath, 'r');
+        const activeFd = fd;
+        class FsRangeTransport extends pdfjs.PDFDataRangeTransport {
+          requestDataRange(begin: number, end: number): void {
+            const clampedEnd = Math.min(end, totalSize);
+            const len = Math.max(0, clampedEnd - begin);
+            const chunk = Buffer.allocUnsafe(len);
+            if (len > 0) {
+              fs.readSync(activeFd, chunk, 0, len, begin);
+            }
+            this.onDataRange(begin, new Uint8Array(chunk));
+          }
+        }
+        loadingTask = pdfjs.getDocument({
+          range: new FsRangeTransport(totalSize, null),
+          rangeChunkSize: 65536,
+          disableAutoFetch: true,
+          disableStream: true,
+          verbosity: 0,
+          disableFontFace: true,
+          useSystemFonts: true,
+        });
+      }
+    } else {
+      return { text: '', title: '', pageCount: 0 };
+    }
+
     doc = await loadingTask.promise;
     const meta = await doc.getMetadata().catch(() => null);
     const rawTitle = typeof meta?.info?.Title === 'string' ? meta.info.Title.trim() : '';
@@ -1641,6 +1704,13 @@ async function extractPdfTextLocally(params: {
     }
     if (loadingTask && typeof loadingTask.destroy === 'function') {
       await loadingTask.destroy().catch(() => {});
+    }
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore
+      }
     }
   }
 }
@@ -1741,9 +1811,21 @@ async function analyzeSingleFileLocally(params: {
   let extractedText = '';
   let pdfTitle = '';
   let pdfPageCount = 0;
+  let pagesRead = 0;
+  let ocrUsed = false;
+  let ocrConfidence = 0;
 
   if (isTextReadableMime(mimeType, ext)) {
     extractedText = getFileBufferSlice(250 * 1024).toString('utf8').slice(0, 120000);
+    pdfPageCount = 1;
+    pagesRead = 1;
+  } else if (isImageExtensionOrMime(mimeType, ext)) {
+    const ocr = await extractTextFromImageFile({ buffer, filePath });
+    extractedText = ocr.text;
+    pdfPageCount = 1;
+    pagesRead = 1;
+    ocrUsed = true;
+    ocrConfidence = ocr.confidence;
   } else if (['docx', 'pptx', 'xlsx'].includes(ext) && sizeBytes <= 50 * 1024 * 1024) {
     const fullBuf = buffer || (filePath && fs.existsSync(filePath) ? fs.readFileSync(filePath) : null);
     if (fullBuf) {
@@ -1754,6 +1836,25 @@ async function analyzeSingleFileLocally(params: {
     extractedText = pdfData.text;
     pdfTitle = pdfData.title;
     pdfPageCount = pdfData.pageCount;
+    pagesRead = Math.min(pdfPageCount, 25);
+
+    const meaningfulLetters = (extractedText.match(/[\p{L}]/gu) || []).length;
+    if (meaningfulLetters < 180) {
+      const ocr = await extractPdfPagesWithOcr({
+        buffer,
+        filePath,
+        maxOcrPages: 6,
+      });
+      if (ocr.text.trim().length > 0) {
+        extractedText = extractedText.trim()
+          ? `${ocr.text}\n${extractedText}`.slice(0, 120000)
+          : ocr.text;
+      }
+      pdfPageCount = pdfPageCount || ocr.totalPages;
+      pagesRead = Math.max(pagesRead, ocr.pagesOcred);
+      ocrUsed = true;
+      ocrConfidence = ocr.confidence;
+    }
   }
 
   // Content-hash duplicate detection (for text-rich files >= 150 chars)
@@ -1821,15 +1922,17 @@ async function analyzeSingleFileLocally(params: {
     targetFolderName = bestFolder;
   }
 
+  const cleanOcrSnippetSource = extractedText.replace(/\[صفحة \d+\]\s*/g, '').trim();
   const suggestedArabicName = meaninglessName
-    ? pickBestDescriptiveTitle(pdfTitle, extractedText, targetFolderName, ext)
+    ? pickBestDescriptiveTitle(pdfTitle, cleanOcrSnippetSource, targetFolderName, ext)
     : ensureExtension(originalName, ext);
 
   let summary: string;
-  if (extractedText.trim().length > 0) {
-    const cleanSnippet = extractedText.replace(/\s+/g, ' ').trim().slice(0, 260);
-    const pageInfo = pdfPageCount > 0 ? ` (${pdfPageCount} صفحة)` : '';
-    summary = `مراجعة محلية للمحتوى${pageInfo}: ${cleanSnippet}${extractedText.length > 260 ? '...' : ''}`;
+  if (cleanOcrSnippetSource.length > 0) {
+    const cleanSnippet = cleanOcrSnippetSource.replace(/\s+/g, ' ').trim().slice(0, 280);
+    const pageInfo = pdfPageCount > 1 ? ` (${pdfPageCount} صفحة)` : '';
+    const ocrLabel = ocrUsed ? 'بالرؤية البصرية OCR' : 'محلياً';
+    summary = `ملف بعنوان «${suggestedArabicName.replace(/\.[^.]+$/, '')}» في مجلد «${targetFolderName}»${pageInfo} — تم استخراج النص ${ocrLabel}: ${cleanSnippet}${cleanOcrSnippetSource.length > 280 ? '...' : ''}`;
   } else if (pdfPageCount > 0) {
     summary = `ملف PDF مكوّن من ${pdfPageCount} صفحة (مستند مصوّر/ممسوح ضوئياً).`;
   } else {
@@ -1852,6 +1955,11 @@ async function analyzeSingleFileLocally(params: {
     duplicateOfExistingFileId: null,
     duplicateReason: '',
     contentHash,
+    extractedText,
+    pageCount: pdfPageCount,
+    pagesRead,
+    ocrUsed,
+    ocrConfidence,
   };
 }
 
@@ -2084,6 +2192,46 @@ async function processSingleUploadedFile(params: {
   };
 
   state.files.push(newRecord);
+
+  // Immediately persist extracted/OCR knowledge so the AI remembers & describes the uploaded book right away
+  if (localResult.extractedText && localResult.extractedText.trim().length > 0) {
+    const cleanIdeas = localResult.extractedText
+      .split(/[\r\n]+|[.!؟؛]+/)
+      .map((s) => s.replace(/\[صفحة \d+\]\s*/g, '').replace(/\s+/g, ' ').trim())
+      .filter((s) => s.length >= 16 && s.length <= 180)
+      .slice(0, 5);
+    const kws = Array.from(
+      new Set(
+        normalizeArabicForSearch(`${newRecord.finalName} ${localResult.extractedText.slice(0, 12000)}`)
+          .split(' ')
+          .filter((w) => w.length >= 3)
+      )
+    ).slice(0, 18);
+
+    localAiEngine.saveKnowledgeRecord(
+      {
+        fileId: newRecord.id,
+        sha256: newRecord.sha256,
+        finalName: newRecord.finalName,
+        folderName: newRecord.folderName,
+        pageCount: localResult.pageCount || 1,
+        pagesRead: localResult.pagesRead || 1,
+        extractedTitle: newRecord.finalName.replace(/\.[^.]+$/, ''),
+        aiSummary: newRecord.summary,
+        keyIdeas: cleanIdeas,
+        keywords: kws,
+        folderComparison: '',
+        relatedFiles: [],
+        searchableExcerpt: localResult.extractedText.slice(0, 28000),
+        analyzedAt: now,
+        needsDeepScan: !localResult.ocrUsed && (localResult.pageCount || 0) > 25,
+        ocrUsed: localResult.ocrUsed,
+        ocrConfidence: localResult.ocrConfidence,
+      },
+      state.files
+    );
+  }
+
   return {
     originalName,
     status: namingStatus,

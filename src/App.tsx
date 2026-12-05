@@ -70,10 +70,11 @@ export default function App() {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const folderInputRef = useRef<HTMLInputElement | null>(null);
 
-  // Add folder state
+  // Add folder & mobile drawer state
   const [newFolderName, setNewFolderName] = useState('');
   const [isAddingFolder, setIsAddingFolder] = useState(false);
   const [showNewFolderInput, setShowNewFolderInput] = useState(false);
+  const [mobileFoldersOpen, setMobileFoldersOpen] = useState(false);
 
   // Inline edit / delete / preview state
   const [editingFileId, setEditingFileId] = useState<string | null>(null);
@@ -357,23 +358,35 @@ export default function App() {
 
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900 flex flex-col">
-      {/* Top Bar Contract: 3 zones separated by gap-8 */}
-      <header className="sticky top-0 z-30 bg-white border-b border-slate-200 px-6 py-3.5">
-        <div className="max-w-[1440px] mx-auto flex items-center justify-between gap-8">
-          {/* Zone 1: Single text element wordmark */}
-          <button
-            type="button"
-            onClick={() => {
-              setSelectedFolder('ALL');
-              setActiveTab('files');
-            }}
-            className="text-lg font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0 cursor-pointer hover:text-blue-700 transition-colors"
-          >
-            منظّم المناهج والملفات
-          </button>
+      {/* Top Bar Contract: Responsive across mobile, tablet, desktop */}
+      <header className="sticky top-0 z-30 bg-white border-b border-slate-200 px-3.5 sm:px-6 py-2.5 sm:py-3.5">
+        <div className="max-w-[1440px] mx-auto flex flex-col md:flex-row md:items-center justify-between gap-2.5 md:gap-6 lg:gap-8">
+          <div className="flex items-center justify-between gap-3">
+            {/* Zone 1: Single text element wordmark */}
+            <button
+              type="button"
+              onClick={() => {
+                setSelectedFolder('ALL');
+                setActiveTab('files');
+              }}
+              className="text-base sm:text-lg font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0 cursor-pointer hover:text-blue-700 transition-colors"
+            >
+              منظّم المناهج والملفات
+            </button>
 
-          {/* Zone 2: Concise single-line nav links */}
-          <nav className="flex items-center gap-6 text-sm font-medium">
+            {/* Mobile/Tablet compact primary CTA */}
+            <a
+              href={getAllFoldersZipDownloadUrl()}
+              download="جميع_المجلدات_المنظمة.zip"
+              className="md:hidden inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-blue-600 rounded-lg hover:bg-blue-700 transition-colors whitespace-nowrap shrink-0"
+            >
+              <Archive className="w-3.5 h-3.5" />
+              <span>تنزيل الكل (ZIP)</span>
+            </a>
+          </div>
+
+          {/* Zone 2: Concise single-line nav links (horizontally scrollable on very narrow phones) */}
+          <nav className="flex items-center gap-4 sm:gap-6 text-xs sm:text-sm font-medium overflow-x-auto border-t md:border-t-0 border-slate-100 pt-2 md:pt-0">
             <button
               type="button"
               onClick={() => setActiveTab('files')}
@@ -414,8 +427,8 @@ export default function App() {
             </button>
           </nav>
 
-          {/* Zone 3: 1 primary CTA */}
-          <div className="shrink-0">
+          {/* Zone 3: Desktop primary CTA */}
+          <div className="hidden md:block shrink-0">
             <a
               href={getAllFoldersZipDownloadUrl()}
               download="جميع_المجلدات_المنظمة.zip"
@@ -430,8 +443,181 @@ export default function App() {
 
       {/* Main Workspace Canvas */}
       <div className="flex-1 max-w-[1440px] w-full mx-auto flex flex-col lg:flex-row">
-        {/* Sidebar: Persistent Folders List */}
-        <aside className="w-full lg:w-72 shrink-0 bg-white border-b lg:border-b-0 lg:border-l border-slate-200 p-5 flex flex-col gap-5">
+        {/* Mobile & Tablet Compact Folders Bar + Collapsible Drawer */}
+        <div className="lg:hidden bg-white border-b border-slate-200 px-3.5 sm:px-5 py-3 flex flex-col gap-2.5">
+          <div className="flex items-center justify-between gap-2">
+            <button
+              type="button"
+              onClick={() => setMobileFoldersOpen((v) => !v)}
+              className="inline-flex items-center gap-2 text-xs sm:text-sm font-bold text-slate-900 cursor-pointer"
+            >
+              <FolderOpen className="w-4 h-4 text-blue-600 shrink-0" />
+              <span>
+                المجلدات ({workspace?.folders.length ?? 0})
+                {selectedFolder !== 'ALL' ? ` · ${selectedFolder}` : ''}
+              </span>
+              <ChevronDown
+                className={`w-4 h-4 text-slate-500 transition-transform ${
+                  mobileFoldersOpen ? 'rotate-180' : ''
+                }`}
+              />
+            </button>
+
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setMobileFoldersOpen(true);
+                  setShowNewFolderInput((v) => !v);
+                }}
+                className="inline-flex items-center gap-1 text-xs font-medium text-blue-600 hover:text-blue-700 whitespace-nowrap cursor-pointer"
+              >
+                <FolderPlus className="w-3.5 h-3.5" />
+                <span>مجلد جديد</span>
+              </button>
+              <button
+                type="button"
+                onClick={handleSmartAudit}
+                disabled={isAuditing}
+                className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-slate-800 bg-slate-100 border border-slate-200 rounded-lg hover:bg-slate-200 disabled:opacity-60 cursor-pointer whitespace-nowrap"
+              >
+                {isAuditing ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <ShieldCheck className="w-3.5 h-3.5 text-emerald-700" />
+                )}
+                <span>فحص ذكي</span>
+              </button>
+            </div>
+          </div>
+
+          {/* Horizontal quick folder switcher for phones & tablets */}
+          {!mobileFoldersOpen && workspace && (
+            <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
+              <button
+                type="button"
+                onClick={() => {
+                  setSelectedFolder('ALL');
+                  setActiveTab('files');
+                }}
+                className={`px-2.5 py-1 rounded-lg text-xs whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
+                  selectedFolder === 'ALL' && activeTab === 'files'
+                    ? 'bg-slate-900 text-white font-semibold'
+                    : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                }`}
+              >
+                الكل ({workspace.files.length})
+              </button>
+              {workspace.folders.map((folder) => {
+                const count = folderCounts.get(folder) ?? 0;
+                const isSelected = selectedFolder === folder && activeTab === 'files';
+                return (
+                  <button
+                    key={folder}
+                    type="button"
+                    onClick={() => {
+                      setSelectedFolder(folder);
+                      setActiveTab('files');
+                    }}
+                    className={`px-2.5 py-1 rounded-lg text-xs whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
+                      isSelected
+                        ? 'bg-blue-600 text-white font-semibold'
+                        : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                    }`}
+                  >
+                    {folder} ({count})
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
+          {mobileFoldersOpen && (
+            <div className="flex flex-col gap-2 pt-1 border-t border-slate-100">
+              {showNewFolderInput && (
+                <form onSubmit={handleCreateFolder} className="flex items-center gap-2">
+                  <input
+                    type="text"
+                    value={newFolderName}
+                    onChange={(e) => setNewFolderName(e.target.value)}
+                    placeholder="اسم المجلد الجديد..."
+                    className="flex-1 min-w-0 px-3 py-1.5 text-xs bg-slate-50 border border-slate-300 rounded-lg focus:outline-none focus:border-blue-600"
+                  />
+                  <button
+                    type="submit"
+                    disabled={isAddingFolder || !newFolderName.trim()}
+                    className="px-3 py-1.5 text-xs font-semibold text-white bg-slate-900 rounded-lg hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    إضافة
+                  </button>
+                </form>
+              )}
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSelectedFolder('ALL');
+                    setActiveTab('files');
+                    setMobileFoldersOpen(false);
+                  }}
+                  className={`flex items-center justify-between gap-2 px-3 py-2 rounded-lg text-xs transition-colors cursor-pointer ${
+                    selectedFolder === 'ALL' && activeTab === 'files'
+                      ? 'bg-slate-900 text-white font-medium'
+                      : 'bg-slate-50 text-slate-700 hover:bg-slate-100'
+                  }`}
+                >
+                  <span className="flex items-center gap-2 truncate">
+                    <FolderOpen className="w-4 h-4 shrink-0" />
+                    <span className="truncate">جميع المجلدات</span>
+                  </span>
+                  <span className="font-mono tabular-nums">{workspace?.files.length ?? 0}</span>
+                </button>
+
+                {workspace?.folders.map((folder) => {
+                  const count = folderCounts.get(folder) ?? 0;
+                  const isSelected = selectedFolder === folder && activeTab === 'files';
+                  return (
+                    <div
+                      key={folder}
+                      className={`flex items-center justify-between gap-1 rounded-lg ${
+                        isSelected ? 'bg-blue-50 text-blue-800' : 'bg-slate-50 text-slate-700'
+                      }`}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSelectedFolder(folder);
+                          setActiveTab('files');
+                          setMobileFoldersOpen(false);
+                        }}
+                        className="flex-1 min-w-0 flex items-center justify-between gap-2 px-3 py-2 text-xs text-right cursor-pointer"
+                      >
+                        <span className="flex items-center gap-2 min-w-0">
+                          <Folder className={`w-3.5 h-3.5 shrink-0 ${isSelected ? 'text-blue-600' : 'text-slate-400'}`} />
+                          <span className="truncate font-medium">{folder}</span>
+                        </span>
+                        <span className="font-mono tabular-nums text-slate-500">{count}</span>
+                      </button>
+                      {count > 0 && (
+                        <a
+                          href={getFolderZipDownloadUrl(folder)}
+                          download={`${folder}.zip`}
+                          className="p-2 text-slate-400 hover:text-blue-600 shrink-0"
+                        >
+                          <Download className="w-3.5 h-3.5" />
+                        </a>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+        </div>
+
+        {/* Desktop Sidebar: Persistent Folders List */}
+        <aside className="hidden lg:flex w-72 shrink-0 bg-white border-l border-slate-200 p-5 flex-col gap-5">
           <div className="flex items-center justify-between gap-2">
             <h2 className="text-sm font-bold text-slate-900">المجلدات المعتمدة</h2>
             <button
@@ -557,7 +743,7 @@ export default function App() {
         </aside>
 
         {/* Main Viewport */}
-        <main className="flex-1 min-w-0 p-6 lg:p-8 flex flex-col gap-6">
+        <main className="flex-1 min-w-0 p-3.5 sm:p-5 lg:p-8 flex flex-col gap-4 sm:gap-6">
           {/* Error Banner */}
           {errorMessage && (
             <div className="flex items-center justify-between gap-4 px-4 py-3 bg-red-50 border border-red-200 rounded-lg text-sm text-red-800">
@@ -614,18 +800,18 @@ export default function App() {
           />
 
           {/* Upload & Full-Review Panel */}
-          <section className="bg-white border border-slate-200 rounded-xl p-5">
-            <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 mb-4">
+          <section className="bg-white border border-slate-200 rounded-xl p-3.5 sm:p-5">
+            <div className="flex flex-col md:flex-row md:items-center justify-between gap-3.5 sm:gap-4 mb-4">
               <div>
-                <h1 className="text-base font-bold text-slate-900">
+                <h1 className="text-sm sm:text-base font-bold text-slate-900">
                   رفع ومراجعة ملفات جديدة
                 </h1>
-                <p className="text-xs text-slate-500 mt-1">
-                  الملفات المسماة بأسماء واضحة تبقى كما هي، والملفات غير المسماة أو المرمّزة بالأرقام والرموز تُراجع بالكامل وتُسمّى وتُفرز تلقائياً مع حذف التكرارات.
+                <p className="text-xs text-slate-500 mt-1 leading-relaxed">
+                  الملفات المسماة بأسماء واضحة تبقى كما هي، والملفات غير المسماة أو المرمّزة أو الصور تُقرأ وتُراجع وتُسمّى وتُفرز تلقائياً مع حذف التكرارات.
                 </p>
               </div>
 
-              <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+              <div className="flex flex-wrap items-center gap-2 sm:gap-2.5 shrink-0">
                 <input
                   ref={fileInputRef}
                   type="file"
@@ -658,7 +844,7 @@ export default function App() {
                 <button
                   type="button"
                   onClick={() => fileInputRef.current?.click()}
-                  className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  className="flex-1 sm:flex-initial inline-flex items-center justify-center gap-2 px-3.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                 >
                   <Upload className="w-4 h-4" />
                   <span>اختيار ملفات</span>
@@ -666,17 +852,17 @@ export default function App() {
                 <button
                   type="button"
                   onClick={() => folderInputRef.current?.click()}
-                  className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  className="flex-1 sm:flex-initial inline-flex items-center justify-center gap-2 px-3.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                 >
                   <FolderUp className="w-4 h-4" />
-                  <span>اختيار مجلد من الجهاز</span>
+                  <span>اختيار مجلد</span>
                 </button>
                 {pendingFiles.length > 0 && (
                   <button
                     type="button"
                     onClick={handleProcessUpload}
                     disabled={isProcessingBatch}
-                    className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-white bg-blue-600 rounded-lg hover:bg-blue-700 disabled:opacity-60 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                    className="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-4 py-2 text-xs font-semibold text-white bg-blue-600 rounded-lg hover:bg-blue-700 disabled:opacity-60 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                   >
                     {isProcessingBatch ? (
                       <>
@@ -700,7 +886,7 @@ export default function App() {
             </div>
 
             {workspace && (
-              <div className="mb-3 flex flex-wrap items-center gap-2.5 text-xs">
+              <div className="mb-3 flex flex-col sm:flex-row sm:flex-wrap sm:items-center gap-2 text-xs">
                 <label htmlFor="upload-target-folder" className="font-medium text-slate-700">
                   مجلد الحفظ المستهدف:
                 </label>
@@ -708,7 +894,7 @@ export default function App() {
                   id="upload-target-folder"
                   value={uploadTargetFolder}
                   onChange={(e) => setUploadTargetFolder(e.target.value)}
-                  className="px-3 py-1.5 text-xs font-medium bg-slate-50 border border-slate-300 rounded-lg text-slate-800 focus:outline-none focus:border-blue-600 cursor-pointer"
+                  className="w-full sm:w-auto max-w-full px-3 py-1.5 text-xs font-medium bg-slate-50 border border-slate-300 rounded-lg text-slate-800 focus:outline-none focus:border-blue-600 cursor-pointer"
                 >
                   <option value="AUTO">تصنيف ومراجعة تلقائية حسب المحتوى</option>
                   {workspace.folders.map((folder) => (
@@ -854,22 +1040,22 @@ export default function App() {
               </div>
 
               {activeTab === 'files' && (
-                <div className="flex items-center gap-3">
-                  <div className="relative">
+                <div className="w-full sm:w-auto flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5">
+                  <div className="relative w-full sm:w-56">
                     <Search className="w-3.5 h-3.5 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none" />
                     <input
                       type="text"
                       value={searchQuery}
                       onChange={(e) => setSearchQuery(e.target.value)}
                       placeholder="بحث بالاسم أو المحتوى..."
-                      className="pr-8 pl-3 py-1.5 text-xs bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-600 w-56"
+                      className="w-full pr-8 pl-3 py-2 sm:py-1.5 text-xs bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-600"
                     />
                   </div>
                   {selectedFolder !== 'ALL' && (
                     <a
                       href={getFolderZipDownloadUrl(selectedFolder)}
                       download={`${selectedFolder}.zip`}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-blue-700 bg-blue-50 border border-blue-200 rounded-lg hover:bg-blue-100 transition-colors whitespace-nowrap shrink-0"
+                      className="inline-flex items-center justify-center gap-1.5 px-3 py-2 sm:py-1.5 text-xs font-semibold text-blue-700 bg-blue-50 border border-blue-200 rounded-lg hover:bg-blue-100 transition-colors whitespace-nowrap shrink-0"
                     >
                       <Download className="w-3.5 h-3.5" />
                       <span>تنزيل مجلد «{selectedFolder}» (ZIP)</span>
@@ -1015,7 +1201,7 @@ export default function App() {
                     return (
                       <div
                         key={file.id}
-                        className="px-5 py-4 hover:bg-slate-50/70 transition-colors flex flex-col gap-2.5"
+                        className="px-3.5 sm:px-5 py-3.5 sm:py-4 hover:bg-slate-50/70 transition-colors flex flex-col gap-2.5"
                       >
                         <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
                           {/* File Identity */}
@@ -1046,12 +1232,12 @@ export default function App() {
                                 </button>
                               </div>
                             ) : (
-                              <div className="flex items-center gap-2 min-w-0">
-                                <FileText className="w-4 h-4 text-blue-600 shrink-0" />
+                              <div className="flex items-start sm:items-center gap-2 min-w-0">
+                                <FileText className="w-4 h-4 text-blue-600 shrink-0 mt-0.5 sm:mt-0" />
                                 <button
                                   type="button"
                                   onClick={() => setPreviewFileId(file.id)}
-                                  className="text-sm font-semibold text-slate-900 hover:text-blue-700 truncate text-right cursor-pointer"
+                                  className="text-sm font-semibold text-slate-900 hover:text-blue-700 break-words sm:truncate text-right cursor-pointer"
                                 >
                                   {file.finalName}
                                 </button>
@@ -1067,9 +1253,9 @@ export default function App() {
                             )}
 
                             {/* Clean Zero-Pill Metadata Line */}
-                            <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-slate-500">
+                            <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-500">
                               <span>
-                                الاسم الأصلي:{' '}
+                                الأصلي:{' '}
                                 <span className="font-mono text-slate-700" dir="ltr">
                                   {file.originalName}
                                 </span>
@@ -1114,7 +1300,7 @@ export default function App() {
                               value={file.folderName}
                               onChange={(e) => handleChangeFolder(file.id, e.target.value)}
                               aria-label="المجلد المستهدف"
-                              className="px-3 py-1.5 text-xs font-medium bg-slate-50 border border-slate-200 rounded-lg text-slate-800 focus:outline-none focus:border-blue-600 cursor-pointer"
+                              className="w-full sm:w-auto px-3 py-2 sm:py-1.5 text-xs font-medium bg-slate-50 border border-slate-200 rounded-lg text-slate-800 focus:outline-none focus:border-blue-600 cursor-pointer"
                             >
                               {workspace.folders.map((folder) => (
                                 <option key={folder} value={folder}>
@@ -1126,7 +1312,7 @@ export default function App() {
                             <button
                               type="button"
                               onClick={() => setPreviewFileId(file.id)}
-                              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-blue-700 bg-blue-50 border border-blue-200 rounded-lg hover:bg-blue-100 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                              className="flex-1 sm:flex-initial inline-flex items-center justify-center gap-1.5 px-3 py-2 sm:py-1.5 text-xs font-semibold text-blue-700 bg-blue-50 border border-blue-200 rounded-lg hover:bg-blue-100 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                             >
                               <Eye className="w-3.5 h-3.5" />
                               <span>فتح ومعاينة</span>
@@ -1135,10 +1321,10 @@ export default function App() {
                             <a
                               href={getFileDownloadUrl(file.id)}
                               download={file.finalName}
-                              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0"
+                              className="flex-1 sm:flex-initial inline-flex items-center justify-center gap-1.5 px-3 py-2 sm:py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0"
                             >
                               <Download className="w-3.5 h-3.5" />
-                              <span>تنزيل الملف</span>
+                              <span>تنزيل</span>
                             </a>
 
                             {isConfirmingDelete ? (
@@ -1146,14 +1332,14 @@ export default function App() {
                                 <button
                                   type="button"
                                   onClick={() => handleDeleteFile(file.id)}
-                                  className="px-2.5 py-1.5 text-xs font-semibold text-white bg-red-600 rounded-lg hover:bg-red-700 cursor-pointer whitespace-nowrap"
+                                  className="px-2.5 py-2 sm:py-1.5 text-xs font-semibold text-white bg-red-600 rounded-lg hover:bg-red-700 cursor-pointer whitespace-nowrap"
                                 >
                                   تأكيد الحذف
                                 </button>
                                 <button
                                   type="button"
                                   onClick={() => setConfirmDeleteId(null)}
-                                  className="px-2 py-1.5 text-xs text-slate-600 hover:text-slate-900 cursor-pointer"
+                                  className="px-2 py-2 sm:py-1.5 text-xs text-slate-600 hover:text-slate-900 cursor-pointer"
                                 >
                                   تراجع
                                 </button>
@@ -1209,102 +1395,174 @@ export default function App() {
                   لم تتم مراجعة دفعات بعد.
                 </div>
               ) : (
-                <div className="overflow-x-auto">
-                  <table className="w-full text-right text-xs">
-                    <thead className="bg-slate-50 border-b border-slate-200 text-slate-600 font-semibold">
-                      <tr>
-                        <th className="px-4 py-3">الاسم الحالي (المرفوع)</th>
-                        <th className="px-4 py-3">الإجراء</th>
-                        <th className="px-4 py-3">الاسم الجديد / المعتمد</th>
-                        <th className="px-4 py-3">المجلد</th>
-                        <th className="px-4 py-3">تفاصيل المراجعة</th>
-                        <th className="px-4 py-3 text-left">تنزيل</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-slate-200">
-                      {workspace.lastBatchReport.map((item, idx) => (
-                        <tr key={`${item.originalName}-${idx}`} className="hover:bg-slate-50/60">
-                          <td className="px-4 py-3.5 align-top font-mono text-slate-800 whitespace-nowrap" dir="ltr">
-                            {item.originalName}
-                            <div className="text-[11px] text-slate-400 tabular-nums mt-0.5">
-                              {formatBytes(item.sizeBytes)}
+                <>
+                  {/* Mobile Card List (< md) */}
+                  <div className="md:hidden divide-y divide-slate-200">
+                    {workspace.lastBatchReport.map((item, idx) => (
+                      <div key={`m-${item.originalName}-${idx}`} className="p-3.5 space-y-2 text-xs">
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="min-w-0">
+                            <div className="font-mono text-slate-500 truncate" dir="ltr">
+                              {item.originalName} ({formatBytes(item.sizeBytes)})
                             </div>
-                          </td>
-                          <td className="px-4 py-3.5 align-top whitespace-nowrap">
-                            {item.status === 'deleted_duplicate' ? (
-                              <span className="font-semibold text-red-700">حُذف (مكرر)</span>
-                            ) : item.status === 'renamed_after_review' ? (
-                              <span className="font-semibold text-blue-700">تسمية بعد المراجعة</span>
-                            ) : (
-                              <span className="font-semibold text-emerald-700">بقي الاسم الأصلي</span>
-                            )}
-                          </td>
-                          <td className="px-4 py-3.5 align-top font-semibold text-slate-900 min-w-[200px]">
-                            {item.status === 'deleted_duplicate' ? (
-                              <span className="text-red-700 font-normal">
-                                مطابق لـ: {item.matchedDuplicateName}
-                              </span>
-                            ) : item.fileId ? (
-                              <button
-                                type="button"
-                                onClick={() => setPreviewFileId(item.fileId)}
-                                className="text-right text-slate-900 hover:text-blue-700 cursor-pointer"
-                              >
-                                {item.finalName}
-                              </button>
-                            ) : (
-                              item.finalName
-                            )}
-                          </td>
-                          <td className="px-4 py-3.5 align-top whitespace-nowrap text-slate-800">
-                            {item.folderName ? (
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setSelectedFolder(item.folderName!);
-                                  setActiveTab('files');
-                                }}
-                                className="text-blue-700 hover:underline cursor-pointer"
-                              >
-                                {item.folderName}
-                              </button>
-                            ) : (
-                              '—'
-                            )}
-                          </td>
-                          <td className="px-4 py-3.5 align-top text-slate-600 leading-relaxed min-w-[260px]">
-                            <div>{item.summary}</div>
-                            <div className="text-[11px] text-slate-500 mt-1">{item.reason}</div>
-                          </td>
-                          <td className="px-4 py-3.5 align-top text-left whitespace-nowrap">
-                            {item.fileId && item.finalName ? (
-                              <div className="inline-flex items-center gap-3">
+                            <div className="font-bold text-slate-900 mt-0.5 text-sm">
+                              {item.status === 'deleted_duplicate'
+                                ? `مطابق لـ: ${item.matchedDuplicateName}`
+                                : item.finalName}
+                            </div>
+                          </div>
+                          <span
+                            className={`shrink-0 font-semibold ${
+                              item.status === 'deleted_duplicate'
+                                ? 'text-red-700'
+                                : item.status === 'renamed_after_review'
+                                  ? 'text-blue-700'
+                                  : 'text-emerald-700'
+                            }`}
+                          >
+                            {item.status === 'deleted_duplicate'
+                              ? 'حُذف (مكرر)'
+                              : item.status === 'renamed_after_review'
+                                ? 'تسمية جديدة'
+                                : 'بقي الأصلي'}
+                          </span>
+                        </div>
+                        {item.folderName && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSelectedFolder(item.folderName!);
+                              setActiveTab('files');
+                            }}
+                            className="inline-flex items-center gap-1 text-blue-700 font-medium cursor-pointer"
+                          >
+                            <Folder className="w-3.5 h-3.5" />
+                            <span>{item.folderName}</span>
+                          </button>
+                        )}
+                        <p className="text-slate-600 leading-relaxed">{item.summary}</p>
+                        {item.fileId && item.finalName && (
+                          <div className="flex items-center gap-2 pt-1">
+                            <button
+                              type="button"
+                              onClick={() => setPreviewFileId(item.fileId)}
+                              className="flex-1 inline-flex items-center justify-center gap-1.5 px-3 py-1.5 font-semibold text-blue-700 bg-blue-50 border border-blue-200 rounded-lg cursor-pointer"
+                            >
+                              <Eye className="w-3.5 h-3.5" />
+                              <span>معاينة</span>
+                            </button>
+                            <a
+                              href={getFileDownloadUrl(item.fileId)}
+                              download={item.finalName}
+                              className="flex-1 inline-flex items-center justify-center gap-1.5 px-3 py-1.5 font-medium text-slate-700 bg-white border border-slate-300 rounded-lg"
+                            >
+                              <Download className="w-3.5 h-3.5" />
+                              <span>تنزيل</span>
+                            </a>
+                          </div>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+
+                  {/* Desktop & Tablet Table (md+) */}
+                  <div className="hidden md:block overflow-x-auto">
+                    <table className="w-full text-right text-xs">
+                      <thead className="bg-slate-50 border-b border-slate-200 text-slate-600 font-semibold">
+                        <tr>
+                          <th className="px-4 py-3">الاسم الحالي (المرفوع)</th>
+                          <th className="px-4 py-3">الإجراء</th>
+                          <th className="px-4 py-3">الاسم الجديد / المعتمد</th>
+                          <th className="px-4 py-3">المجلد</th>
+                          <th className="px-4 py-3">تفاصيل المراجعة</th>
+                          <th className="px-4 py-3 text-left">تنزيل</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-200">
+                        {workspace.lastBatchReport.map((item, idx) => (
+                          <tr key={`${item.originalName}-${idx}`} className="hover:bg-slate-50/60">
+                            <td className="px-4 py-3.5 align-top font-mono text-slate-800 whitespace-nowrap" dir="ltr">
+                              {item.originalName}
+                              <div className="text-[11px] text-slate-400 tabular-nums mt-0.5">
+                                {formatBytes(item.sizeBytes)}
+                              </div>
+                            </td>
+                            <td className="px-4 py-3.5 align-top whitespace-nowrap">
+                              {item.status === 'deleted_duplicate' ? (
+                                <span className="font-semibold text-red-700">حُذف (مكرر)</span>
+                              ) : item.status === 'renamed_after_review' ? (
+                                <span className="font-semibold text-blue-700">تسمية بعد المراجعة</span>
+                              ) : (
+                                <span className="font-semibold text-emerald-700">بقي الاسم الأصلي</span>
+                              )}
+                            </td>
+                            <td className="px-4 py-3.5 align-top font-semibold text-slate-900 min-w-[200px]">
+                              {item.status === 'deleted_duplicate' ? (
+                                <span className="text-red-700 font-normal">
+                                  مطابق لـ: {item.matchedDuplicateName}
+                                </span>
+                              ) : item.fileId ? (
                                 <button
                                   type="button"
                                   onClick={() => setPreviewFileId(item.fileId)}
-                                  className="inline-flex items-center gap-1 text-slate-700 hover:text-blue-700 font-medium cursor-pointer"
+                                  className="text-right text-slate-900 hover:text-blue-700 cursor-pointer"
                                 >
-                                  <Eye className="w-3.5 h-3.5" />
-                                  <span>معاينة</span>
+                                  {item.finalName}
                                 </button>
-                                <a
-                                  href={getFileDownloadUrl(item.fileId)}
-                                  download={item.finalName}
-                                  className="inline-flex items-center gap-1 text-blue-600 hover:text-blue-800 font-medium"
+                              ) : (
+                                item.finalName
+                              )}
+                            </td>
+                            <td className="px-4 py-3.5 align-top whitespace-nowrap text-slate-800">
+                              {item.folderName ? (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setSelectedFolder(item.folderName!);
+                                    setActiveTab('files');
+                                  }}
+                                  className="text-blue-700 hover:underline cursor-pointer"
                                 >
-                                  <Download className="w-3.5 h-3.5" />
-                                  <span>تنزيل</span>
-                                </a>
-                              </div>
-                            ) : (
-                              <span className="text-slate-400">—</span>
-                            )}
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
+                                  {item.folderName}
+                                </button>
+                              ) : (
+                                '—'
+                              )}
+                            </td>
+                            <td className="px-4 py-3.5 align-top text-slate-600 leading-relaxed min-w-[260px]">
+                              <div>{item.summary}</div>
+                              <div className="text-[11px] text-slate-500 mt-1">{item.reason}</div>
+                            </td>
+                            <td className="px-4 py-3.5 align-top text-left whitespace-nowrap">
+                              {item.fileId && item.finalName ? (
+                                <div className="inline-flex items-center gap-3">
+                                  <button
+                                    type="button"
+                                    onClick={() => setPreviewFileId(item.fileId)}
+                                    className="inline-flex items-center gap-1 text-slate-700 hover:text-blue-700 font-medium cursor-pointer"
+                                  >
+                                    <Eye className="w-3.5 h-3.5" />
+                                    <span>معاينة</span>
+                                  </button>
+                                  <a
+                                    href={getFileDownloadUrl(item.fileId)}
+                                    download={item.finalName}
+                                    className="inline-flex items-center gap-1 text-blue-600 hover:text-blue-800 font-medium"
+                                  >
+                                    <Download className="w-3.5 h-3.5" />
+                                    <span>تنزيل</span>
+                                  </a>
+                                </div>
+                              ) : (
+                                <span className="text-slate-400">—</span>
+                              )}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </>
               )}
             </section>
           )}

@@ -60,7 +60,9 @@ const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
   const [pdfDoc, setPdfDoc] = useState<pdfjsLib.PDFDocumentProxy | null>(null);
   const [numPages, setNumPages] = useState(0);
   const [currentPage, setCurrentPage] = useState(1);
-  const [scale, setScale] = useState(1.25);
+  const [scale, setScale] = useState(() =>
+    typeof window !== 'undefined' && window.innerWidth < 640 ? 0.9 : 1.25
+  );
   const [loadingDoc, setLoadingDoc] = useState(true);
   const [renderingPage, setRenderingPage] = useState(false);
   const [pdfError, setPdfError] = useState<string | null>(null);
@@ -209,8 +211,8 @@ const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
   return (
     <div className="flex-1 min-h-0 flex flex-col">
       {/* PDF Controls Bar */}
-      <div className="px-4 py-2 bg-white border-b border-slate-200 flex flex-wrap items-center justify-between gap-3 shrink-0 text-xs">
-        <div className="flex items-center gap-2">
+      <div className="px-3 sm:px-4 py-2 bg-white border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 sm:gap-3 shrink-0 text-xs">
+        <div className="flex items-center gap-1.5 sm:gap-2">
           <button
             type="button"
             disabled={currentPage <= 1}
@@ -218,11 +220,11 @@ const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
             className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md border border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100 disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed"
           >
             <ChevronRight className="w-3.5 h-3.5" />
-            <span>السابقة</span>
+            <span className="hidden xs:inline sm:inline">السابقة</span>
           </button>
 
           <div className="flex items-center gap-1.5 text-slate-700">
-            <span>صفحة</span>
+            <span className="hidden sm:inline">صفحة</span>
             <input
               type="number"
               min={1}
@@ -235,9 +237,9 @@ const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
                 }
               }}
               aria-label="رقم الصفحة"
-              className="w-14 px-2 py-1 text-center font-mono tabular-nums border border-slate-300 rounded-md bg-white focus:outline-none focus:border-blue-600"
+              className="w-12 sm:w-14 px-1.5 sm:px-2 py-1 text-center font-mono tabular-nums border border-slate-300 rounded-md bg-white focus:outline-none focus:border-blue-600"
             />
-            <span className="font-mono tabular-nums text-slate-500">من {numPages}</span>
+            <span className="font-mono tabular-nums text-slate-500">/ {numPages}</span>
           </div>
 
           <button
@@ -246,12 +248,12 @@ const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
             onClick={() => setCurrentPage((p) => Math.min(numPages, p + 1))}
             className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md border border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100 disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed"
           >
-            <span>التالية</span>
+            <span className="hidden xs:inline sm:inline">التالية</span>
             <ChevronLeft className="w-3.5 h-3.5" />
           </button>
         </div>
 
-        <div className="flex items-center gap-1.5">
+        <div className="flex items-center gap-1 sm:gap-1.5">
           <button
             type="button"
             disabled={scale <= 0.6}
@@ -261,7 +263,7 @@ const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
           >
             <ZoomOut className="w-3.5 h-3.5" />
           </button>
-          <span className="w-12 text-center font-mono tabular-nums text-slate-700">
+          <span className="w-11 sm:w-12 text-center font-mono tabular-nums text-slate-700">
             {Math.round(scale * 100)}%
           </span>
           <button
@@ -280,11 +282,11 @@ const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
       {/* Scrollable Canvas Stage */}
       <div
         ref={containerRef}
-        className="flex-1 min-h-0 overflow-auto p-4 sm:p-6 flex justify-center items-start bg-slate-200/70"
+        className="flex-1 min-h-0 overflow-auto p-2.5 sm:p-6 flex justify-center items-start bg-slate-200/70"
       >
         <canvas
           ref={canvasRef}
-          className="bg-white shadow-md border border-slate-300 rounded-sm"
+          className="bg-white shadow-md border border-slate-300 rounded-sm max-w-full sm:max-w-none h-auto"
         />
       </div>
     </div>
@@ -381,7 +383,7 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
 
   return (
     <div
-      className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-[2px] flex items-center justify-center p-3 sm:p-6"
+      className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-[2px] flex items-center justify-center p-0 sm:p-4 lg:p-6"
       role="dialog"
       aria-modal="true"
       aria-label={`معاينة ${file.finalName}`}
@@ -389,34 +391,45 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="bg-white border border-slate-200 rounded-xl w-full max-w-6xl h-[90vh] flex flex-col overflow-hidden shadow-2xl">
+      <div className="bg-white border border-slate-200 rounded-none sm:rounded-xl w-full max-w-6xl h-[100dvh] sm:h-[90vh] flex flex-col overflow-hidden shadow-2xl">
         {/* Modal Header */}
-        <div className="px-5 py-3.5 border-b border-slate-200 bg-white flex flex-wrap items-center justify-between gap-4 shrink-0">
-          <div className="min-w-0 flex-1">
-            <div className="flex items-center gap-2 min-w-0">
-              <FileText className="w-4 h-4 text-blue-600 shrink-0" />
-              <h2 className="text-sm sm:text-base font-bold text-slate-900 truncate">
-                {file.finalName}
-              </h2>
-            </div>
-            <div className="mt-0.5 flex flex-wrap items-center gap-2 text-xs text-slate-500">
-              <span className="inline-flex items-center gap-1 text-slate-700 font-medium">
-                <Folder className="w-3.5 h-3.5 text-slate-400" />
-                {file.folderName}
-              </span>
-              <span aria-hidden="true">·</span>
-              <span className="font-mono tabular-nums">{formatBytes(file.sizeBytes)}</span>
-              <span aria-hidden="true">·</span>
-              <span>
-                الأصلي:{' '}
-                <span className="font-mono text-slate-700" dir="ltr">
-                  {file.originalName}
+        <div className="px-3.5 sm:px-5 py-3 sm:py-3.5 border-b border-slate-200 bg-white flex flex-col md:flex-row md:items-center justify-between gap-2.5 sm:gap-4 shrink-0">
+          <div className="min-w-0 flex-1 flex items-start justify-between gap-2">
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center gap-2 min-w-0">
+                <FileText className="w-4 h-4 text-blue-600 shrink-0" />
+                <h2 className="text-sm sm:text-base font-bold text-slate-900 truncate">
+                  {file.finalName}
+                </h2>
+              </div>
+              <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-slate-500">
+                <span className="inline-flex items-center gap-1 text-slate-700 font-medium">
+                  <Folder className="w-3.5 h-3.5 text-slate-400" />
+                  {file.folderName}
                 </span>
-              </span>
+                <span aria-hidden="true">·</span>
+                <span className="font-mono tabular-nums">{formatBytes(file.sizeBytes)}</span>
+                <span className="hidden sm:inline" aria-hidden="true">·</span>
+                <span className="hidden sm:inline">
+                  الأصلي:{' '}
+                  <span className="font-mono text-slate-700" dir="ltr">
+                    {file.originalName}
+                  </span>
+                </span>
+              </div>
             </div>
+
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="إغلاق المعاينة"
+              className="md:hidden p-2 text-slate-500 hover:text-slate-900 hover:bg-slate-100 rounded-lg transition-colors cursor-pointer shrink-0"
+            >
+              <X className="w-5 h-5" />
+            </button>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <div className="flex flex-wrap items-center gap-1.5 sm:gap-2 shrink-0">
             {filesInScope.length > 1 && (
               <div className="flex items-center gap-1 border border-slate-200 rounded-lg p-0.5 bg-slate-50">
                 <button
@@ -428,7 +441,7 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
                 >
                   <ChevronRight className="w-4 h-4" />
                 </button>
-                <span className="px-2 text-xs font-mono tabular-nums text-slate-600">
+                <span className="px-1.5 sm:px-2 text-xs font-mono tabular-nums text-slate-600">
                   {currentIndex + 1} / {filesInScope.length}
                 </span>
                 <button
@@ -446,7 +459,7 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
             <button
               type="button"
               onClick={() => setShowDetails((v) => !v)}
-              className="px-3 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors cursor-pointer whitespace-nowrap"
+              className="px-2.5 sm:px-3 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors cursor-pointer whitespace-nowrap"
             >
               {showDetails ? 'إخفاء الملخص' : 'ملخص المراجعة'}
             </button>
@@ -455,26 +468,26 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
               href={previewUrl}
               target="_blank"
               rel="noopener noreferrer"
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 transition-colors whitespace-nowrap"
+              className="inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 transition-colors whitespace-nowrap"
             >
               <ExternalLink className="w-3.5 h-3.5" />
-              <span>فتح في تبويب</span>
+              <span className="hidden sm:inline">فتح في تبويب</span>
             </a>
 
             <a
               href={downloadUrl}
               download={file.finalName}
-              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold text-white bg-blue-600 rounded-lg hover:bg-blue-700 transition-colors whitespace-nowrap"
+              className="inline-flex items-center gap-1.5 px-3 sm:px-3.5 py-1.5 text-xs font-semibold text-white bg-blue-600 rounded-lg hover:bg-blue-700 transition-colors whitespace-nowrap"
             >
               <Download className="w-3.5 h-3.5" />
-              <span>تنزيل الملف</span>
+              <span>تنزيل</span>
             </a>
 
             <button
               type="button"
               onClick={onClose}
               aria-label="إغلاق المعاينة"
-              className="p-2 text-slate-500 hover:text-slate-900 hover:bg-slate-100 rounded-lg transition-colors cursor-pointer"
+              className="hidden md:inline-flex p-2 text-slate-500 hover:text-slate-900 hover:bg-slate-100 rounded-lg transition-colors cursor-pointer"
             >
               <X className="w-4 h-4" />
             </button>
