@@ -11,6 +11,7 @@ import {
   createFolderOnDriveServer,
   deleteOnDriveServer,
   downloadDriveFileToCache,
+  DriveServerError,
   getDriveBlobCachePath,
   isValidDriveId,
   renameOrMoveOnDriveServer,
@@ -68,11 +69,33 @@ const localAiEngine = new LocalAiKnowledgeEngine({
 // Active Drive-backed workspace registry (empty on boot until Firestore/Drive syncs)
 const syncedFilesMap = new Map<string, SyncedFileRecord>();
 let syncedFolderNames: string[] = [];
+let activeSyncedRepoId: string | null = null;
 
 const analysisQueue = new AnalysisQueueManager({
   blobsDir: BLOBS_DIR,
   localAiEngine,
   getAllFiles: () => Array.from(syncedFilesMap.values()),
+  onTaskCompleted: (task) => {
+    const existing = syncedFilesMap.get(task.fileId);
+    if (existing && task.result) {
+      syncedFilesMap.set(task.fileId, {
+        ...existing,
+        summary: task.result.summary,
+        aiSummary: task.result.aiSummary,
+        extractedTitle: task.result.extractedTitle,
+        searchableExcerpt: task.result.searchableExcerpt,
+        keyIdeas: task.result.keyIdeas,
+        keywords: task.result.keywords,
+        folderComparison: task.result.folderComparison,
+        pageCount: task.result.pageCount,
+        pagesRead: task.result.pagesRead,
+        analysisStatus: 'completed',
+        analysisProgress: 100,
+        analysisStage: 'تم الفهم والتلخيص والحفظ بنجاح ✓',
+        analysisEngine: task.engine,
+      });
+    }
+  },
 });
 
 let lastRunsRefreshAt = 0;
@@ -313,7 +336,7 @@ async function extractPdfTextLocally(params: {
     doc = await loadingTask.promise;
     const meta = await doc.getMetadata().catch(() => null);
     const rawTitle = typeof meta?.info?.Title === 'string' ? meta.info.Title.trim() : '';
-    const maxPages = Math.min(doc.numPages || 0, 25);
+    const maxPages = Math.min(doc.numPages || 0, 10);
     const pageTexts: string[] = [];
     let totalLen = 0;
 
@@ -510,7 +533,7 @@ async function analyzeUploadedFileQuickly(params: {
 
     const letters = (extractedText.match(/[\p{L}]/gu) || []).length;
     if (letters < 180) {
-      const ocr = await extractPdfPagesWithOcr({ filePath, maxOcrPages: 6 });
+      const ocr = await extractPdfPagesWithOcr({ filePath, maxOcrPages: 3 });
       if (ocr.text.trim().length > 0) {
         extractedText = extractedText.trim()
           ? `${ocr.text}\n${extractedText}`.slice(0, 120000)
@@ -700,12 +723,13 @@ async function startServer() {
           ? req.body.previousChangeToken.trim()
           : '';
       const preferGitHubActions = req.body?.preferGitHubActions !== false;
+      const isPublicRepo = req.body?.isPublicRepo === true;
 
       if (!isValidDriveId(rootFolderId)) {
         res.status(400).json({ error: 'معرف مجلد Google Drive غير صالح.' });
         return;
       }
-      if (!accessToken) {
+      if (!accessToken && !isPublicRepo) {
         res.status(401).json({ error: 'يرجى تسجيل الدخول بحساب Google لمنح صلاحية مزامنة Drive.' });
         return;
       }
@@ -724,6 +748,7 @@ async function startServer() {
         accessToken,
         rootFolderId,
         previousChangeToken,
+        isPublicRepo,
       });
 
       const existingByDriveId = new Map<string, SyncedFileRecord>();
@@ -937,7 +962,9 @@ async function startServer() {
     } catch (err) {
       console.error('Error in /api/drive/sync:', err);
       const message = err instanceof Error ? err.message : 'تعذر المزامنة مع Google Drive.';
-      res.status(500).json({ error: message });
+      const status = err instanceof DriveServerError ? err.status : 500;
+      const activationUrl = err instanceof DriveServerError ? err.activationUrl : undefined;
+      res.status(status).json({ error: message, activationUrl });
     }
   });
 
@@ -1563,6 +1590,7 @@ async function startServer() {
     const allFiles = Array.from(syncedFilesMap.values());
     const baseStatus = localAiEngine.getStatus(allFiles);
     const activeTasks = analysisQueue.getTasksSnapshot();
+    const queuedRemaining = analysisQueue.getQueuedRemainingCount();
 
     if (analysisQueue.isGitHubConfigured() && Date.now() - lastRunsRefreshAt > 10000) {
       lastRunsRefreshAt = Date.now();
@@ -1574,9 +1602,11 @@ async function startServer() {
       ...baseStatus,
       isScanning:
         baseStatus.isScanning ||
+        analysisQueue.hasPendingOrActiveWork() ||
         activeTasks.some(
           (t) => t.status === 'queued' || t.status === 'downloading' || t.status === 'analyzing'
         ),
+      queuedRemaining,
       activeTasks,
       githubConfigured: ghInfo.configured,
       githubBatchSize: ghInfo.batchSize,
@@ -1631,11 +1661,19 @@ async function startServer() {
       });
 
       const ghInfo = analysisQueue.getGitHubPublicInfo();
+      const activeTasks = analysisQueue.getTasksSnapshot();
+      const queuedRemaining = analysisQueue.getQueuedRemainingCount();
       res.json({
         ...result,
         status: {
           ...localAiEngine.getStatus(Array.from(syncedFilesMap.values())),
-          activeTasks: analysisQueue.getTasksSnapshot(),
+          isScanning:
+            analysisQueue.hasPendingOrActiveWork() ||
+            activeTasks.some(
+              (t) => t.status === 'queued' || t.status === 'downloading' || t.status === 'analyzing'
+            ),
+          queuedRemaining,
+          activeTasks,
           githubConfigured: ghInfo.configured,
           githubBatchSize: ghInfo.batchSize,
           activeWorkflowRuns: ghInfo.activeRuns,
@@ -1649,22 +1687,46 @@ async function startServer() {
 
   app.post('/api/ai/sync-records', (req, res) => {
     try {
+      const repoId = typeof req.body?.repoId === 'string' ? req.body.repoId : null;
+      const explicitClear = req.body?.explicitClear === true;
       const entries = Array.isArray(req.body?.entries) ? req.body.entries : [];
-      syncedFilesMap.clear();
-      const folderSet = new Set<string>();
-      for (const entry of entries) {
-        const f = entry?.file;
-        if (!f || !f.id) continue;
-        syncedFilesMap.set(f.id, f);
-        if (f.folderName) folderSet.add(f.folderName);
+
+      if (explicitClear || (repoId && activeSyncedRepoId && repoId !== activeSyncedRepoId)) {
+        syncedFilesMap.clear();
+        syncedFolderNames = [];
       }
-      syncedFolderNames = Array.from(folderSet);
-      localAiEngine.syncFromExternalKnowledge(entries);
+      if (repoId) activeSyncedRepoId = repoId;
+
+      if (entries.length > 0) {
+        const incomingIds = new Set<string>();
+        const folderSet = new Set<string>(syncedFolderNames);
+        for (const entry of entries) {
+          const f = entry?.file;
+          if (!f || !f.id) continue;
+          incomingIds.add(f.id);
+          syncedFilesMap.set(f.id, f);
+          if (f.folderName) folderSet.add(f.folderName);
+        }
+        for (const existingId of Array.from(syncedFilesMap.keys())) {
+          if (!incomingIds.has(existingId)) {
+            syncedFilesMap.delete(existingId);
+          }
+        }
+        syncedFolderNames = Array.from(folderSet);
+        localAiEngine.syncFromExternalKnowledge(entries);
+      }
 
       const ghInfo = analysisQueue.getGitHubPublicInfo();
+      const activeTasks = analysisQueue.getTasksSnapshot();
       res.json({
         ...localAiEngine.getStatus(Array.from(syncedFilesMap.values())),
-        activeTasks: analysisQueue.getTasksSnapshot(),
+        isScanning:
+          analysisQueue.hasPendingOrActiveWork() ||
+          activeTasks.some(
+            (t) => t.status === 'queued' || t.status === 'downloading' || t.status === 'analyzing'
+          ),
+        queuedRemaining: analysisQueue.getQueuedRemainingCount(),
+        activeTasks,
         githubConfigured: ghInfo.configured,
         githubBatchSize: ghInfo.batchSize,
         activeWorkflowRuns: ghInfo.activeRuns,

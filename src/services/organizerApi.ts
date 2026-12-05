@@ -1,3 +1,4 @@
+import { DriveApiError } from './driveClient';
 import { getCachedDriveAccessToken } from './firebaseClient';
 import type {
   AiFileKnowledge,
@@ -43,10 +44,14 @@ async function handleJsonResponse<T>(res: Response): Promise<T> {
   const rawText = await res.text();
   if (!res.ok) {
     let message = '';
+    let activationUrl: string | undefined;
     try {
-      const data = JSON.parse(rawText) as { error?: unknown };
+      const data = JSON.parse(rawText) as { error?: unknown; activationUrl?: unknown };
       if (data && typeof data.error === 'string' && data.error.trim()) {
         message = data.error;
+      }
+      if (data && typeof data.activationUrl === 'string' && data.activationUrl.trim()) {
+        activationUrl = data.activationUrl.trim();
       }
     } catch {
       // Non-JSON response
@@ -60,6 +65,9 @@ async function handleJsonResponse<T>(res: Response): Promise<T> {
         message = `حدث خطأ في الخادم (رمز ${res.status}).`;
       }
     }
+    if (activationUrl) {
+      throw new DriveApiError(message, { status: res.status, activationUrl });
+    }
     throw new Error(message);
   }
   return JSON.parse(rawText) as T;
@@ -71,6 +79,7 @@ export async function syncDriveWorkspaceApi(params: {
   existingFiles: OrganizedFile[];
   tombstones: DeletedTombstoneEntry[];
   preferGitHubActions?: boolean;
+  isPublicRepo?: boolean;
 }): Promise<DriveSyncResponse> {
   const res = await fetch('/api/drive/sync', {
     method: 'POST',
@@ -369,11 +378,16 @@ export async function enqueueAnalysisFiles(
   );
 }
 
-export async function syncKnowledgeRecordsToServer(files: OrganizedFile[]): Promise<AiScanStatus> {
+export async function syncKnowledgeRecordsToServer(
+  files: OrganizedFile[],
+  options?: { repoId?: string; explicitClear?: boolean }
+): Promise<AiScanStatus> {
   const res = await fetch('/api/ai/sync-records', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
+      repoId: options?.repoId,
+      explicitClear: options?.explicitClear === true,
       entries: files.map((f) => ({
         file: {
           id: f.id,

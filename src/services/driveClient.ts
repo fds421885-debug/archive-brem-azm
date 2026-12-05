@@ -1,5 +1,97 @@
 import type { DriveBrowserFolder } from '../types/organizer';
 
+export class DriveApiError extends Error {
+  status: number;
+  activationUrl?: string;
+  projectId?: string;
+
+  constructor(
+    message: string,
+    options: { status: number; activationUrl?: string; projectId?: string }
+  ) {
+    super(message);
+    this.name = 'DriveApiError';
+    this.status = options.status;
+    this.activationUrl = options.activationUrl;
+    this.projectId = options.projectId;
+  }
+}
+
+export function extractActivationUrl(text: string): string | null {
+  const match = text.match(/https:\/\/console\.(?:developers|cloud)\.google\.com\/[^\s"'<>\\]+/i);
+  return match ? match[0].replace(/[.,;)]+$/, '') : null;
+}
+
+export function parseDriveHttpError(status: number, rawBody: string, contextLabel: string): DriveApiError {
+  let rawMessage = rawBody;
+  let activationUrl = extractActivationUrl(rawBody) || undefined;
+  let projectId: string | undefined;
+
+  try {
+    const parsed = JSON.parse(rawBody) as {
+      error?: {
+        message?: string;
+        errors?: Array<{ reason?: string }>;
+        details?: Array<{
+          reason?: string;
+          metadata?: { activationUrl?: string; consumer?: string };
+        }>;
+      };
+    };
+    if (parsed?.error?.message) {
+      rawMessage = parsed.error.message;
+      activationUrl = activationUrl || extractActivationUrl(rawMessage) || undefined;
+    }
+    for (const detail of parsed?.error?.details || []) {
+      if (detail?.metadata?.activationUrl) {
+        activationUrl = detail.metadata.activationUrl;
+      }
+      if (detail?.metadata?.consumer) {
+        const m = detail.metadata.consumer.match(/projects\/(\d+)/);
+        if (m) projectId = m[1];
+      }
+    }
+  } catch {
+    // Plain text error body
+  }
+
+  if (!projectId) {
+    const projMatch = rawMessage.match(/project\s+(\d{6,})/i);
+    if (projMatch) projectId = projMatch[1];
+  }
+
+  const isDisabled =
+    status === 403 &&
+    (/has not been used in project/i.test(rawMessage) ||
+      /is disabled/i.test(rawMessage) ||
+      /accessNotConfigured/i.test(rawBody) ||
+      /SERVICE_DISABLED/i.test(rawBody));
+
+  if (isDisabled) {
+    const fallbackUrl = projectId
+      ? `https://console.cloud.google.com/apis/api/drive.googleapis.com/overview?project=${projectId}`
+      : 'https://console.cloud.google.com/apis/library/drive.googleapis.com';
+    const finalUrl = activationUrl || fallbackUrl;
+    return new DriveApiError(
+      `خدمة Google Drive API غير مفعّلة بعد في مشروع Google Cloud${projectId ? ` (${projectId})` : ''}. قم بتفعيلها مرة واحدة فقط للأبد عبر الرابط ثم اضغط «إعادة المحاولة».`,
+      { status, activationUrl: finalUrl, projectId }
+    );
+  }
+
+  if (status === 401) {
+    return new DriveApiError(
+      'انتهت صلاحية جلسة Google Drive الحالية. اضغط على زر تسجيل الدخول بـ Google لتحديث الصلاحية.',
+      { status }
+    );
+  }
+
+  return new DriveApiError(`${contextLabel} (${status}): ${rawMessage.slice(0, 260)}`, {
+    status,
+    activationUrl,
+    projectId,
+  });
+}
+
 export function extractDriveFolderId(input: string): string {
   const trimmed = input.trim();
   if (!trimmed) return '';
@@ -42,7 +134,7 @@ export async function listMyDriveFolders(
   });
   if (!res.ok) {
     const errText = await res.text().catch(() => '');
-    throw new Error(`تعذر قراءة مجلدات Google Drive (${res.status}): ${errText.slice(0, 160)}`);
+    throw parseDriveHttpError(res.status, errText, 'تعذر قراءة مجلدات Google Drive');
   }
   const data = (await res.json()) as { files?: DriveBrowserFolder[] };
   return data.files || [];
@@ -63,7 +155,8 @@ export async function getDriveFolderMetadata(
     }
   );
   if (!res.ok) {
-    throw new Error('تعذر الوصول إلى المجلد المحدد على Google Drive. تأكد من الرابط أو الصلاحيات.');
+    const errText = await res.text().catch(() => '');
+    throw parseDriveHttpError(res.status, errText, 'تعذر الوصول إلى المجلد المحدد على Google Drive');
   }
   return (await res.json()) as DriveBrowserFolder;
 }
@@ -90,7 +183,7 @@ export async function createFolderOnDrive(
   );
   if (!res.ok) {
     const errText = await res.text().catch(() => '');
-    throw new Error(`تعذر إنشاء المجلد على Google Drive: ${errText.slice(0, 140)}`);
+    throw parseDriveHttpError(res.status, errText, 'تعذر إنشاء المجلد على Google Drive');
   }
   return (await res.json()) as DriveBrowserFolder;
 }
@@ -118,6 +211,7 @@ export async function renameOrMoveDriveFileClient(
     }
   );
   if (!res.ok) {
-    throw new Error(`تعذر تحديث الملف على Google Drive (${res.status}).`);
+    const errText = await res.text().catch(() => '');
+    throw parseDriveHttpError(res.status, errText, 'تعذر تحديث الملف على Google Drive');
   }
 }

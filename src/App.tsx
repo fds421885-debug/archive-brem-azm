@@ -30,7 +30,9 @@ import { DriveConnectModal, GoogleSignInButton } from './components/DriveConnect
 import { FilePreviewModal } from './components/FilePreviewModal';
 import { LiveSyncNotificationBar } from './components/LiveSyncNotificationBar';
 import { LocalAiAssistantPanel } from './components/LocalAiAssistantPanel';
+import { DriveApiError, extractActivationUrl } from './services/driveClient';
 import {
+  auth,
   getCachedDriveAccessToken,
   initFirebaseAuth,
   signInWithGoogleDrive,
@@ -109,6 +111,18 @@ export default function App() {
   const [selectedFolder, setSelectedFolder] = useState<string | 'ALL'>('ALL');
   const [searchQuery, setSearchQuery] = useState('');
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [errorActivationUrl, setErrorActivationUrl] = useState<string | null>(null);
+
+  const presentError = useCallback((err: unknown, fallback: string) => {
+    if (err instanceof DriveApiError) {
+      setErrorMessage(err.message);
+      setErrorActivationUrl(err.activationUrl || extractActivationUrl(err.message));
+      return;
+    }
+    const msg = err instanceof Error ? err.message : fallback;
+    setErrorMessage(msg);
+    setErrorActivationUrl(extractActivationUrl(msg));
+  }, []);
 
   // Drive Sync & Modals
   const [isSyncingDrive, setIsSyncingDrive] = useState(false);
@@ -233,8 +247,8 @@ export default function App() {
   );
 
   useEffect(() => {
-    if (!linkedRepo?.id) return;
-    syncKnowledgeRecordsToServer(filesRef.current)
+    if (!linkedRepo?.id || filesRef.current.length === 0) return;
+    syncKnowledgeRecordsToServer(filesRef.current, { repoId: linkedRepo.id })
       .then((status) => setAiStatus(status))
       .catch(() => {});
   }, [linkedRepo?.id, knowledgeSyncKey]);
@@ -266,20 +280,46 @@ export default function App() {
 
     for (const task of status.activeTasks || []) {
       if (task.status === 'completed' && task.result) {
+        autoEnqueuedRef.current.add(task.fileId);
         const completionKey = `${task.fileId}:${task.completedAt || task.updatedAt}`;
         if (!persistedCompletionsRef.current.has(completionKey)) {
           persistedCompletionsRef.current.add(completionKey);
-          if (repo?.id) {
+          const resultData = task.result;
+          // Immediately reflect completed book summary in UI (both signed-in & public visitors)
+          setFiles((prev) =>
+            prev.map((f) =>
+              f.id === task.fileId
+                ? {
+                    ...f,
+                    summary: resultData.summary,
+                    aiSummary: resultData.aiSummary,
+                    extractedTitle: resultData.extractedTitle,
+                    searchableExcerpt: resultData.searchableExcerpt,
+                    keyIdeas: resultData.keyIdeas,
+                    keywords: resultData.keywords,
+                    folderComparison: resultData.folderComparison,
+                    pageCount: resultData.pageCount,
+                    pagesRead: resultData.pagesRead,
+                    analysisStatus: 'completed',
+                    analysisProgress: 100,
+                    analysisStage: 'اكتمل الفهم والحفظ في قاعدة البيانات',
+                    analysisEngine: task.engine,
+                  }
+                : f
+            )
+          );
+
+          if (repo?.id && auth.currentUser?.emailVerified) {
             void updateFileAnalysisInFirestore(repo.id, task.fileId, {
-              summary: task.result.summary,
-              aiSummary: task.result.aiSummary,
-              extractedTitle: task.result.extractedTitle,
-              searchableExcerpt: task.result.searchableExcerpt,
-              keyIdeas: task.result.keyIdeas,
-              keywords: task.result.keywords,
-              folderComparison: task.result.folderComparison,
-              pageCount: task.result.pageCount,
-              pagesRead: task.result.pagesRead,
+              summary: resultData.summary,
+              aiSummary: resultData.aiSummary,
+              extractedTitle: resultData.extractedTitle,
+              searchableExcerpt: resultData.searchableExcerpt,
+              keyIdeas: resultData.keyIdeas,
+              keywords: resultData.keywords,
+              folderComparison: resultData.folderComparison,
+              pageCount: resultData.pageCount,
+              pagesRead: resultData.pagesRead,
               analysisStatus: 'completed',
               analysisProgress: 100,
               analysisStage: 'اكتمل الفهم والحفظ في قاعدة البيانات',
@@ -288,13 +328,13 @@ export default function App() {
           }
         }
 
-        // Keep completed checkmark visible for 1.8s, then remove so AnimatePresence glides it away
+        // Keep completed checkmark visible briefly (950ms), then clear cleanly as next file advances
         if (!removalTimersRef.current.has(task.fileId)) {
           const timerId = window.setTimeout(() => {
             dismissedTasksRef.current.add(task.fileId);
             setVisibleTasks((prev) => prev.filter((t) => t.fileId !== task.fileId));
             removalTimersRef.current.delete(task.fileId);
-          }, 1800);
+          }, 950);
           removalTimersRef.current.set(task.fileId, timerId);
         }
       } else if (task.status === 'queued' || task.status === 'downloading' || task.status === 'analyzing') {
@@ -326,10 +366,11 @@ export default function App() {
   const hasActiveTasks = useMemo(
     () =>
       Boolean(aiStatus?.isScanning) ||
+      (aiStatus?.queuedRemaining ?? 0) > 0 ||
       visibleTasks.some(
         (t) => t.status === 'queued' || t.status === 'downloading' || t.status === 'analyzing'
       ),
-    [aiStatus?.isScanning, visibleTasks]
+    [aiStatus?.isScanning, aiStatus?.queuedRemaining, visibleTasks]
   );
 
   // Poll /api/analysis/status rapidly while files are downloading/reading/summarizing
@@ -349,25 +390,29 @@ export default function App() {
     }
 
     poll();
-    const timer = window.setInterval(poll, 1300);
+    const timer = window.setInterval(poll, 700);
     return () => {
       active = false;
       window.clearInterval(timer);
     };
   }, [linkedRepo?.id, hasActiveTasks, syncTasksFromStatus]);
 
-  // 6. Two-Way Google Drive Sync Function
+  // 6. Two-Way Google Drive Sync Function (supports authenticated 2-way sync AND public read sync)
   const runTwoWayDriveSync = useCallback(
     async (
       targetRepoId?: string,
       targetDriveFolderId?: string,
       previousToken?: string,
-      quiet = false
+      quiet = false,
+      forcePublicFlag?: boolean
     ) => {
       const repoId = targetRepoId || linkedRepoRef.current?.id;
       const rootDriveId = targetDriveFolderId || linkedRepoRef.current?.driveFolderId;
+      const isPublicRepo = forcePublicFlag ?? Boolean(linkedRepoRef.current?.isPublic);
       const activeToken = driveTokenRef.current || getCachedDriveAccessToken();
-      if (!repoId || !rootDriveId || !activeToken || syncingLockRef.current) return;
+      if (!repoId || !rootDriveId || (!activeToken && !isPublicRepo) || syncingLockRef.current) {
+        return;
+      }
 
       syncingLockRef.current = true;
       if (!quiet) {
@@ -383,55 +428,70 @@ export default function App() {
           existingFiles: filesRef.current,
           tombstones: tombstonesRef.current,
           preferGitHubActions: true,
+          isPublicRepo,
         });
 
-        // Respect permanent deletion tombstones (also clean on Drive if re-discovered)
         const tombstoneSet = new Set(tombstonesRef.current.map((t) => t.driveFileId));
         const filteredUpserts = syncRes.upsertedFiles.filter(
           (f) => !tombstoneSet.has(f.driveFileId)
         );
 
-        await upsertFoldersInFirestore(repoId, syncRes.folders);
-        if (filteredUpserts.length > 0) {
-          const existingSet = new Set(filesRef.current.map((f) => f.id));
-          await upsertFilesInFirestore(repoId, filteredUpserts, existingSet);
-        }
+        if (auth.currentUser?.emailVerified) {
+          await upsertFoldersInFirestore(repoId, syncRes.folders);
+          if (filteredUpserts.length > 0) {
+            const existingSet = new Set(filesRef.current.map((f) => f.id));
+            await upsertFilesInFirestore(repoId, filteredUpserts, existingSet);
+          }
 
-        // Propagate lightweight Drive-side renames/moves without re-summarizing
-        for (const renamed of syncRes.renamedFiles) {
-          await updateFileRenameOrMoveInFirestore(repoId, renamed.id, {
-            finalName: renamed.finalName,
-            folderId: renamed.folderId,
-            folderName: renamed.folderName,
-          }).catch(() => {});
-        }
+          // Propagate lightweight Drive-side renames/moves without re-summarizing
+          for (const renamed of syncRes.renamedFiles) {
+            await updateFileRenameOrMoveInFirestore(repoId, renamed.id, {
+              finalName: renamed.finalName,
+              folderId: renamed.folderId,
+              folderName: renamed.folderName,
+            }).catch(() => {});
+          }
 
-        // Propagate Drive-side deletions permanently
-        for (let i = 0; i < syncRes.deletedFileIds.length; i++) {
-          const delId = syncRes.deletedFileIds[i];
-          const delDriveId = syncRes.deletedDriveFileIds[i] || delId;
-          await permanentlyDeleteFileInFirestore(
+          // Propagate Drive-side deletions permanently
+          for (let i = 0; i < syncRes.deletedFileIds.length; i++) {
+            const delId = syncRes.deletedFileIds[i];
+            const delDriveId = syncRes.deletedDriveFileIds[i] || delId;
+            await permanentlyDeleteFileInFirestore(
+              repoId,
+              delId,
+              delDriveId,
+              'deleted-on-drive'
+            ).catch(() => {});
+          }
+
+          await updateRepositorySyncCursor(
             repoId,
-            delId,
-            delDriveId,
-            'deleted-on-drive'
+            syncRes.repository.driveChangeToken || '',
+            syncRes.repository.lastSyncedAt
           ).catch(() => {});
+        } else {
+          // Read-only visitor view: reflect freshly synced public Drive files in UI immediately
+          if (syncRes.folders.length > 0) {
+            setFolderItems(syncRes.folders);
+          }
+          if (filteredUpserts.length > 0) {
+            setFiles((prev) => {
+              const byId = new Map(prev.map((f) => [f.id, f]));
+              for (const nf of filteredUpserts) {
+                if (!byId.has(nf.id)) byId.set(nf.id, nf);
+              }
+              return Array.from(byId.values());
+            });
+          }
         }
-
-        await updateRepositorySyncCursor(
-          repoId,
-          syncRes.repository.driveChangeToken || '',
-          syncRes.repository.lastSyncedAt
-        ).catch(() => {});
 
         const status = await fetchAnalysisStatus();
         syncTasksFromStatus(status);
         setErrorMessage(null);
+        setErrorActivationUrl(null);
       } catch (err) {
         if (!quiet) {
-          setErrorMessage(
-            err instanceof Error ? err.message : 'تعذر إكمال المزامنة مع Google Drive.'
-          );
+          presentError(err, 'تعذر إكمال المزامنة مع Google Drive.');
         }
       } finally {
         syncingLockRef.current = false;
@@ -439,21 +499,24 @@ export default function App() {
         setSyncStatusText(null);
       }
     },
-    [syncTasksFromStatus]
+    [syncTasksFromStatus, presentError]
   );
 
-  // Auto two-way Drive sync on sign-in + every 30s while tab is visible
+  // Auto two-way Drive sync on sign-in OR public repo load + periodic sync while tab is visible
   const didInitialAutoSyncRef = useRef<string>('');
   useEffect(() => {
-    if (!linkedRepo?.id || !linkedRepo.driveFolderId || !driveToken) return;
-    const syncKey = `${linkedRepo.id}:${driveToken.slice(0, 16)}`;
+    if (!linkedRepo?.id || !linkedRepo.driveFolderId) return;
+    if (!driveToken && !linkedRepo.isPublic) return;
+
+    const syncKey = `${linkedRepo.id}:${driveToken ? driveToken.slice(0, 16) : 'public'}`;
     if (didInitialAutoSyncRef.current !== syncKey) {
       didInitialAutoSyncRef.current = syncKey;
       void runTwoWayDriveSync(
         linkedRepo.id,
         linkedRepo.driveFolderId,
         linkedRepo.driveChangeToken,
-        false
+        Boolean(!driveToken),
+        linkedRepo.isPublic
       );
     }
 
@@ -463,13 +526,21 @@ export default function App() {
           linkedRepo.id,
           linkedRepo.driveFolderId,
           linkedRepo.driveChangeToken,
-          true
+          true,
+          linkedRepo.isPublic
         );
       }
-    }, 30000);
+    }, driveToken ? 30000 : 60000);
 
     return () => window.clearInterval(timer);
-  }, [linkedRepo?.id, linkedRepo?.driveFolderId, linkedRepo?.driveChangeToken, driveToken, runTwoWayDriveSync]);
+  }, [
+    linkedRepo?.id,
+    linkedRepo?.driveFolderId,
+    linkedRepo?.driveChangeToken,
+    linkedRepo?.isPublic,
+    driveToken,
+    runTwoWayDriveSync,
+  ]);
 
   // Derived folder names and counts
   const folderNames = useMemo(() => {
@@ -556,7 +627,7 @@ export default function App() {
       if (gh) setGithubInfo(gh);
     }
 
-    await runTwoWayDriveSync(repoId, params.folderId, '', false);
+    await runTwoWayDriveSync(repoId, params.folderId, '', false, params.isPublic);
   };
 
   const handleSaveGitHubOnly = async (config: {
@@ -768,6 +839,11 @@ export default function App() {
     setIsQueryingAi(true);
     setAiError(null);
     try {
+      if (filesRef.current.length > 0 && (!aiStatus || aiStatus.indexedCount === 0)) {
+        await syncKnowledgeRecordsToServer(filesRef.current, {
+          repoId: linkedRepoRef.current?.id,
+        }).catch(() => null);
+      }
       const res = await askLocalAi(queryText, folderFilter);
       setAiQueryResponse(res);
     } catch (err) {
@@ -821,6 +897,7 @@ export default function App() {
       {/* Epic Animated Live Sync & Analysis Notification Bar */}
       <LiveSyncNotificationBar
         tasks={visibleTasks}
+        queuedRemaining={aiStatus?.queuedRemaining || 0}
         isSyncingDrive={isSyncingDrive}
         syncStatusText={syncStatusText}
         githubConfigured={Boolean(aiStatus?.githubConfigured || githubInfo?.configured)}
@@ -850,13 +927,15 @@ export default function App() {
                 <button
                   type="button"
                   onClick={() =>
-                    driveToken ? void runTwoWayDriveSync() : setDriveModalOpen(true)
+                    driveToken || linkedRepo.isPublic
+                      ? void runTwoWayDriveSync()
+                      : setDriveModalOpen(true)
                   }
                   disabled={isSyncingDrive}
                   className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-blue-700 bg-blue-50 border border-blue-200 rounded-lg whitespace-nowrap cursor-pointer"
                 >
                   <RefreshCw className={`w-3.5 h-3.5 ${isSyncingDrive ? 'animate-spin' : ''}`} />
-                  <span>{driveToken ? 'مزامنة' : 'ربط Drive'}</span>
+                  <span>{driveToken || linkedRepo.isPublic ? 'مزامنة' : 'ربط Drive'}</span>
                 </button>
               )}
               <button
@@ -917,7 +996,9 @@ export default function App() {
               <button
                 type="button"
                 onClick={() =>
-                  driveToken ? void runTwoWayDriveSync() : setDriveModalOpen(true)
+                  driveToken || linkedRepo.isPublic
+                    ? void runTwoWayDriveSync()
+                    : setDriveModalOpen(true)
                 }
                 disabled={isSyncingDrive}
                 className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-blue-700 bg-blue-50 border border-blue-200 rounded-lg hover:bg-blue-100 disabled:opacity-60 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
@@ -1242,18 +1323,36 @@ export default function App() {
 
         {/* Main Viewport */}
         <main className="flex-1 min-w-0 p-3.5 sm:p-5 lg:p-8 flex flex-col gap-4 sm:gap-6">
-          {errorMessage && (
-            <div className="flex items-center justify-between gap-4 px-4 py-3 bg-red-50 border border-red-200 rounded-lg text-sm text-red-800">
-              <span>{errorMessage}</span>
-              <button
-                type="button"
-                onClick={() => setErrorMessage(null)}
-                className="text-red-600 hover:text-red-800 cursor-pointer shrink-0"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-          )}
+          {errorMessage && (() => {
+            const activationLink = errorActivationUrl || extractActivationUrl(errorMessage);
+            return (
+              <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 bg-red-50 border border-red-200 rounded-lg text-sm text-red-800">
+                <div className="flex flex-wrap items-center gap-3 min-w-0">
+                  <span>{errorMessage}</span>
+                  {activationLink && (
+                    <a
+                      href={activationLink}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-red-700 rounded-lg hover:bg-red-800 whitespace-nowrap"
+                    >
+                      تفعيل Google Drive API الآن (مرة واحدة للأبد)
+                    </a>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setErrorMessage(null);
+                    setErrorActivationUrl(null);
+                  }}
+                  className="text-red-600 hover:text-red-800 cursor-pointer shrink-0"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            );
+          })()}
 
           {/* Empty State when NO Drive Repository is linked yet */}
           {!repoLoading && !linkedRepo && (

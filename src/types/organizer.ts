@@ -164,6 +164,7 @@ export interface AiScanStatus {
   progressPercent: number;
   lastScanAt: string | null;
   dbSizeBytes: number;
+  queuedRemaining?: number;
   activeTasks: LiveFileProgressTask[];
   githubConfigured: boolean;
   githubBatchSize: number;

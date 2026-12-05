@@ -108,30 +108,34 @@ jobs:
                   if suffix.lower() == ".pdf" or "pdf" in mime_type:
                       doc = fitz.open(tmp_path)
                       page_count = len(doc)
-                      max_pages = min(page_count, 50)
-                      pages_read = max_pages
+                      max_pages = min(page_count, 15)
+                      pages_read = 0
                       chunks = []
+                      total_chars = 0
 
                       for idx in range(max_pages):
                           page = doc[idx]
                           txt = page.get_text("text").strip()
-                          if len(txt) < 30 and idx < 12:
-                              pix = page.get_pixmap(dpi=160)
+                          if len(txt) < 30 and idx < 4:
+                              pix = page.get_pixmap(dpi=130)
                               img = Image.open(io.BytesIO(pix.tobytes("png")))
                               txt = pytesseract.image_to_string(img, lang="ara+eng").strip()
                               ocr_used = True
                           if txt:
                               chunks.append(f"[صفحة {idx+1}] {txt}")
-                          if (idx + 1) % 5 == 0 or idx == max_pages - 1:
-                              pct = 35 + int(((idx + 1) / max(max_pages, 1)) * 50)
-                              post_progress(
-                                  file_id,
-                                  pct,
-                                  f"GitHub Actions: قراءة صفحة {idx+1} من {max_pages}...",
-                                  idx + 1,
-                                  page_count,
-                              )
-                      extracted_text = "\n".join(chunks)[:120000]
+                              total_chars += len(txt)
+                          pages_read = idx + 1
+                          pct = 32 + int((pages_read / max(max_pages, 1)) * 55)
+                          post_progress(
+                              file_id,
+                              pct,
+                              f"GitHub Actions: قراءة صفحة {pages_read} من {max_pages}...",
+                              pages_read,
+                              page_count,
+                          )
+                          if total_chars >= 20000 and idx >= 4:
+                              break
+                      extracted_text = "\n".join(chunks)[:60000]
                       meta_title = (doc.metadata or {}).get("title", "").strip()
                       if len(meta_title) >= 4:
                           extracted_title = meta_title

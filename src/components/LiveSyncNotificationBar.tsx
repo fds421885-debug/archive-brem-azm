@@ -5,6 +5,7 @@ import type { LiveFileProgressTask } from '../types/organizer';
 
 interface LiveSyncNotificationBarProps {
   tasks: LiveFileProgressTask[];
+  queuedRemaining?: number;
   isSyncingDrive: boolean;
   syncStatusText: string | null;
   githubConfigured: boolean;
@@ -13,7 +14,7 @@ interface LiveSyncNotificationBarProps {
 
 function getStageDisplay(task: LiveFileProgressTask): string {
   if (task.status === 'completed') {
-    return 'اكتمل الفهم والتلخيص والحفظ بنجاح';
+    return 'اكتمل الفهم والتلخيص والحفظ بنجاح ✓';
   }
   if (task.status === 'failed') {
     return task.errorMessage || 'تعذر إكمال التحليل';
@@ -28,6 +29,7 @@ function getStageDisplay(task: LiveFileProgressTask): string {
 
 export const LiveSyncNotificationBar: React.FC<LiveSyncNotificationBarProps> = ({
   tasks,
+  queuedRemaining = 0,
   isSyncingDrive,
   syncStatusText,
   githubConfigured,
@@ -35,18 +37,22 @@ export const LiveSyncNotificationBar: React.FC<LiveSyncNotificationBarProps> = (
 }) => {
   const [collapsed, setCollapsed] = useState(false);
 
-  const hasContent = isSyncingDrive || tasks.length > 0;
+  const hasContent = isSyncingDrive || tasks.length > 0 || queuedRemaining > 0;
   if (!hasContent) return null;
 
   const activeCount = tasks.filter(
     (t) => t.status === 'queued' || t.status === 'downloading' || t.status === 'analyzing'
   ).length;
   const completedCount = tasks.filter((t) => t.status === 'completed').length;
-  const overallPercent =
-    tasks.length > 0
+  const currentActiveTask = tasks.find(
+    (t) => t.status === 'analyzing' || t.status === 'downloading' || t.status === 'queued'
+  );
+  const overallPercent = currentActiveTask
+    ? Math.max(4, currentActiveTask.progress || 0)
+    : tasks.length > 0
       ? Math.round(tasks.reduce((sum, t) => sum + (t.progress || 0), 0) / tasks.length)
-      : isSyncingDrive
-        ? 35
+      : isSyncingDrive || queuedRemaining > 0
+        ? 20
         : 100;
 
   return (
@@ -93,12 +99,12 @@ export const LiveSyncNotificationBar: React.FC<LiveSyncNotificationBarProps> = (
                       : { duration: 0.35 }
                   }
                   className={`w-7 h-7 rounded-lg flex items-center justify-center shrink-0 ${
-                    activeCount === 0 && !isSyncingDrive && completedCount > 0
+                    activeCount === 0 && !isSyncingDrive && queuedRemaining === 0 && completedCount > 0
                       ? 'bg-emerald-100 text-emerald-700'
                       : 'bg-blue-50 text-blue-600'
                   }`}
                 >
-                  {activeCount === 0 && !isSyncingDrive && completedCount > 0 ? (
+                  {activeCount === 0 && !isSyncingDrive && queuedRemaining === 0 && completedCount > 0 ? (
                     <svg className="w-4 h-4" viewBox="0 0 24 24" fill="none">
                       <motion.path
                         d="M5 13l4 4L19 7"
@@ -122,30 +128,32 @@ export const LiveSyncNotificationBar: React.FC<LiveSyncNotificationBarProps> = (
                       {isSyncingDrive && syncStatusText
                         ? syncStatusText
                         : activeCount > 0
-                          ? `جاري فحص وفهم ${activeCount} ${activeCount === 1 ? 'ملف' : 'ملفات'}...`
-                          : 'اكتملت معالجة الملفات وحُفظت في قاعدة البيانات'}
+                          ? 'جاري قراءة وتلخيص الملف الحالي...'
+                          : queuedRemaining > 0
+                            ? 'جاري تجهيز الملف التالي بالترتيب...'
+                            : 'اكتملت معالجة الملف وحُفظ في قاعدة البيانات'}
                     </span>
                     <span className="font-mono tabular-nums text-[11px] font-semibold text-blue-700">
                       {overallPercent}%
                     </span>
                   </div>
-                  <div className="flex items-center gap-2 text-[11px] text-slate-500 mt-0.5">
+                  <div className="flex flex-wrap items-center gap-2 text-[11px] text-slate-500 mt-0.5">
                     {githubConfigured ? (
                       <span className="inline-flex items-center gap-1 text-indigo-700 font-medium">
                         <GitBranch className="w-3 h-3" />
-                        <span>GitHub Actions + حفظ تلقائي</span>
+                        <span>GitHub Actions · ملف بملف بالترتيب</span>
                       </span>
                     ) : (
                       <span className="inline-flex items-center gap-1 text-slate-600">
                         <Cpu className="w-3 h-3" />
-                        <span>قراءة عميقة وتلخيص ذكي + OCR</span>
+                        <span>معالجة سريعة ملف بملف · OCR</span>
                       </span>
                     )}
-                    {tasks.length > 1 && (
+                    {queuedRemaining > 0 && (
                       <>
                         <span aria-hidden="true">·</span>
-                        <span className="font-mono tabular-nums">
-                          {completedCount}/{tasks.length} مكتمل
+                        <span className="font-mono tabular-nums font-semibold text-slate-700">
+                          متبقي {queuedRemaining} {queuedRemaining === 1 ? 'ملف' : 'ملفات'} في الدور
                         </span>
                       </>
                     )}
@@ -180,7 +188,7 @@ export const LiveSyncNotificationBar: React.FC<LiveSyncNotificationBarProps> = (
                   className="max-h-[260px] overflow-y-auto px-3 py-2 space-y-2 bg-slate-50/70"
                 >
                   <AnimatePresence mode="popLayout" initial={false}>
-                    {tasks.slice(0, 6).map((task) => {
+                    {tasks.slice(0, 3).map((task) => {
                       const isDone = task.status === 'completed';
                       const isFailed = task.status === 'failed';
                       const isNearDone = !isDone && !isFailed && task.progress >= 80;
@@ -362,12 +370,6 @@ export const LiveSyncNotificationBar: React.FC<LiveSyncNotificationBarProps> = (
                       );
                     })}
                   </AnimatePresence>
-
-                  {tasks.length > 6 && (
-                    <div className="text-center text-[11px] text-slate-500 pt-0.5 font-mono tabular-nums">
-                      + {tasks.length - 6} ملفات إضافية في قائمة الانتظار
-                    </div>
-                  )}
                 </motion.div>
               )}
             </AnimatePresence>

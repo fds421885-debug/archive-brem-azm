@@ -157,16 +157,16 @@ async function preprocessImageBuffer(
   input: Buffer,
   mode: 'standard' | 'high_contrast'
 ): Promise<Buffer> {
-  const base = sharp(input, { failOn: 'none', limitInputPixels: 40_000_000 }).rotate();
+  const base = sharp(input, { failOn: 'none', limitInputPixels: 30_000_000 }).rotate();
   const meta = await base.metadata().catch(() => ({ width: undefined, height: undefined }));
-  const origW = meta.width || 1200;
+  const origW = meta.width || 1100;
 
   let pipeline = base;
-  if (origW < 1100) {
-    const targetW = Math.min(1800, Math.max(1200, Math.round(origW * 2)));
-    pipeline = pipeline.resize({ width: targetW, kernel: sharp.kernel.lanczos3 });
-  } else if (origW > 1650) {
-    pipeline = pipeline.resize({ width: 1650, kernel: sharp.kernel.lanczos3 });
+  if (origW < 900) {
+    const targetW = Math.min(1150, Math.max(950, Math.round(origW * 1.5)));
+    pipeline = pipeline.resize({ width: targetW });
+  } else if (origW > 1150) {
+    pipeline = pipeline.resize({ width: 1150 });
   }
 
   pipeline = pipeline
@@ -176,14 +176,13 @@ async function preprocessImageBuffer(
 
   if (mode === 'high_contrast') {
     pipeline = pipeline
-      .linear(1.45, -45)
-      .sharpen({ sigma: 1.5 })
+      .linear(1.4, -40)
       .threshold(152);
   } else {
-    pipeline = pipeline.sharpen({ sigma: 1.15 });
+    pipeline = pipeline.sharpen({ sigma: 1.0 });
   }
 
-  return pipeline.png().toBuffer();
+  return pipeline.png({ compressionLevel: 1 }).toBuffer();
 }
 
 async function recognizePreprocessedBuffer(
@@ -204,32 +203,18 @@ async function recognizePreprocessedBuffer(
 async function recognizeWithAdaptivePasses(
   worker: Worker,
   rawImageBuffer: Buffer,
-  tryHarderOnLowText = true
+  tryHarderOnLowText = false
 ): Promise<{ text: string; confidence: number }> {
   const standardBuf = await preprocessImageBuffer(rawImageBuffer, 'standard');
   let best = await recognizePreprocessedBuffer(worker, standardBuf, PSM.AUTO);
-  let bestScore = scoreOcrCandidate(best.text, best.confidence);
+  const bestScore = scoreOcrCandidate(best.text, best.confidence);
 
   const letterCount = (best.text.match(/[\p{L}]/gu) || []).length;
-  if (tryHarderOnLowText && (letterCount < 55 || best.confidence < 56)) {
+  if (tryHarderOnLowText && letterCount < 15) {
     const highContrastBuf = await preprocessImageBuffer(rawImageBuffer, 'high_contrast');
     const hcAttempt = await recognizePreprocessedBuffer(worker, highContrastBuf, PSM.AUTO);
-    const hcScore = scoreOcrCandidate(hcAttempt.text, hcAttempt.confidence);
-    if (hcScore > bestScore) {
+    if (scoreOcrCandidate(hcAttempt.text, hcAttempt.confidence) > bestScore) {
       best = hcAttempt;
-      bestScore = hcScore;
-    }
-
-    const bestLetters = (best.text.match(/[\p{L}]/gu) || []).length;
-    if (bestLetters < 25) {
-      const singleBlockAttempt = await recognizePreprocessedBuffer(
-        worker,
-        standardBuf,
-        PSM.SINGLE_BLOCK
-      );
-      if (scoreOcrCandidate(singleBlockAttempt.text, singleBlockAttempt.confidence) > bestScore) {
-        best = singleBlockAttempt;
-      }
     }
   }
 
@@ -254,8 +239,8 @@ export async function extractTextFromImageFile(params: {
       const result = await recognizeWithAdaptivePasses(worker, rawBuf, true);
       scheduleIdleWorkerRelease();
       return {
-        text: result.text.slice(0, 120000),
-        firstPagesText: result.text.slice(0, 6000),
+        text: result.text.slice(0, 60000),
+        firstPagesText: result.text.slice(0, 4000),
         confidence: Math.round(result.confidence),
         pagesOcred: 1,
         totalPages: 1,
@@ -267,20 +252,19 @@ export async function extractTextFromImageFile(params: {
   });
 }
 
-export function selectRepresentativePdfPages(totalPages: number, maxOcrPages = 12): number[] {
+export function selectRepresentativePdfPages(totalPages: number, maxOcrPages = 4): number[] {
   if (totalPages <= 0) return [];
   if (totalPages <= maxOcrPages) {
     return Array.from({ length: totalPages }, (_, i) => i + 1);
   }
 
   const chosen = new Set<number>();
-  // Always read cover, cataloging page, TOC, preface, and initial lessons
-  const frontCount = Math.min(totalPages, Math.max(6, Math.floor(maxOcrPages * 0.65)));
+  // Read cover, TOC/intro, and key early/mid samples for fast indexing
+  const frontCount = Math.min(totalPages, Math.max(2, Math.ceil(maxOcrPages * 0.75)));
   for (let p = 1; p <= frontCount; p++) {
     chosen.add(p);
   }
 
-  // Sample evenly across the rest of the book
   const remainingSlots = maxOcrPages - chosen.size;
   if (remainingSlots > 0 && totalPages > frontCount) {
     const span = totalPages - frontCount;
@@ -298,8 +282,9 @@ export async function extractPdfPagesWithOcr(params: {
   buffer?: Buffer;
   maxOcrPages?: number;
   releaseWorkerAfter?: boolean;
+  onProgress?: (pagesDone: number, totalTarget: number, totalPdfPages: number) => void;
 }): Promise<OcrExtractionResult> {
-  const { filePath, buffer, maxOcrPages = 12, releaseWorkerAfter = false } = params;
+  const { filePath, buffer, maxOcrPages = 4, releaseWorkerAfter = false, onProgress } = params;
 
   return runSerializedOcr(async () => {
     let loadingTask: { promise: Promise<any>; destroy: () => Promise<void> } | null = null;
@@ -375,12 +360,14 @@ export async function extractPdfPagesWithOcr(params: {
       let confidenceSum = 0;
       let confidenceCount = 0;
       let totalChars = 0;
+      let processedCount = 0;
 
-      for (const pageNum of targetPages) {
+      for (let i = 0; i < targetPages.length; i++) {
+        const pageNum = targetPages[i];
         const page = await doc.getPage(pageNum);
         try {
           const baseVp = page.getViewport({ scale: 1 });
-          const targetScale = Math.min(2.1, Math.max(1.15, 1280 / Math.max(baseVp.width, 1)));
+          const targetScale = Math.min(1.5, Math.max(1.0, 1050 / Math.max(baseVp.width, 1)));
           const vp = page.getViewport({ scale: targetScale });
           const canvas = createCanvas(Math.max(1, Math.floor(vp.width)), Math.max(1, Math.floor(vp.height)));
           const ctx = canvas.getContext('2d');
@@ -392,11 +379,11 @@ export async function extractPdfPagesWithOcr(params: {
           }).promise;
 
           const pngBuf = canvas.toBuffer('image/png');
-          const recognized = await recognizeWithAdaptivePasses(worker, pngBuf, pageNum <= 8);
+          const recognized = await recognizeWithAdaptivePasses(worker, pngBuf, pageNum === 1);
 
           if (recognized.text) {
             pageTexts.push(`[صفحة ${pageNum}] ${recognized.text}`);
-            if (pageNum <= 6) {
+            if (pageNum <= 4) {
               frontTexts.push(recognized.text);
             }
             totalChars += recognized.text.length;
@@ -405,13 +392,15 @@ export async function extractPdfPagesWithOcr(params: {
             confidenceSum += recognized.confidence;
             confidenceCount += 1;
           }
+          processedCount = i + 1;
+          onProgress?.(processedCount, targetPages.length, totalPages);
         } finally {
           if (typeof page.cleanup === 'function') {
             page.cleanup();
           }
         }
 
-        if (totalChars >= 60000) break;
+        if (totalChars >= 14000 && processedCount >= 2) break;
         await new Promise<void>((resolve) => setImmediate(resolve));
       }
 
@@ -422,10 +411,10 @@ export async function extractPdfPagesWithOcr(params: {
       }
 
       return {
-        text: pageTexts.join('\n').slice(0, 120000),
-        firstPagesText: frontTexts.join('\n').slice(0, 6000),
+        text: pageTexts.join('\n').slice(0, 60000),
+        firstPagesText: frontTexts.join('\n').slice(0, 4000),
         confidence: confidenceCount > 0 ? Math.round(confidenceSum / confidenceCount) : 0,
-        pagesOcred: targetPages.length,
+        pagesOcred: processedCount || targetPages.length,
         totalPages,
       };
     } catch (err) {

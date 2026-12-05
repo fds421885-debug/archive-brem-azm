@@ -96,7 +96,7 @@ export interface AiQueryResponse {
   results: AiSearchMatch[];
 }
 
-const MAX_PDF_PAGES = 50;
+const MAX_PDF_PAGES = 15;
 const MAX_EXCERPT_CHARS = 28000;
 const DB_VERSION = 2;
 
@@ -773,10 +773,13 @@ export class LocalAiKnowledgeEngine {
       fs.copyFileSync(filePath, safeBlobPath);
     }
 
-    const extracted = await this.extractUpTo50Pages({
-      ...file,
-      sha256: file.sha256 || file.id,
-    });
+    const extracted = await this.extractUpTo50Pages(
+      {
+        ...file,
+        sha256: file.sha256 || file.id,
+      },
+      onProgress
+    );
 
     onProgress?.(
       82,
@@ -829,7 +832,10 @@ export class LocalAiKnowledgeEngine {
     return this.db.records[file.id] || record;
   }
 
-  private async extractUpTo50Pages(file: AiFileRecordInput): Promise<{
+  private async extractUpTo50Pages(
+    file: AiFileRecordInput,
+    onProgress?: (progress: number, stage: string, pagesRead: number, totalPages: number) => void
+  ): Promise<{
     text: string;
     firstPagesText: string;
     title: string;
@@ -860,6 +866,7 @@ export class LocalAiKnowledgeEngine {
       ['txt', 'md', 'csv', 'json', 'html', 'htm', 'xml', 'yaml', 'yml'].includes(ext)
     ) {
       try {
+        onProgress?.(55, 'جاري قراءة النص المباشر...', 1, 1);
         const stat = fs.statSync(filePath);
         const readLen = Math.min(stat.size, 250 * 1024);
         const buf = Buffer.allocUnsafe(readLen);
@@ -894,6 +901,7 @@ export class LocalAiKnowledgeEngine {
 
     // 2. Images -> High-accuracy Local OCR (Arabic + English + Calligraphy/Kufic/Quranic)
     if (isImageExtensionOrMime(mime, ext)) {
+      onProgress?.(45, 'جاري قراءة الصورة بالرؤية البصرية OCR...', 0, 1);
       const ocr = await extractTextFromImageFile({ filePath });
       return {
         text: ocr.text,
@@ -1027,8 +1035,10 @@ export class LocalAiKnowledgeEngine {
         rawTitle = typeof meta?.info?.Title === 'string' ? meta.info.Title.trim() : '';
         totalPages = doc.numPages || 0;
         pagesToRead = Math.min(totalPages, MAX_PDF_PAGES);
+        onProgress?.(28, `جاري قراءة صفحات الكتاب (${pagesToRead} من ${totalPages})...`, 0, totalPages);
         const pageTexts: string[] = [];
         let totalLen = 0;
+        let actualPagesRead = 0;
 
         for (let p = 1; p <= pagesToRead; p++) {
           const page = await doc.getPage(p);
@@ -1045,14 +1055,20 @@ export class LocalAiKnowledgeEngine {
             pageTexts.push(pageText);
             totalLen += pageText.length;
           }
-          if (totalLen >= 120000) break;
-          if (p % 5 === 0) {
+          actualPagesRead = p;
+          if (p === 1 || p % 2 === 0 || p === pagesToRead) {
+            const pct = 30 + Math.round((p / Math.max(pagesToRead, 1)) * 45);
+            onProgress?.(pct, `قراءة صفحة ${p} من ${pagesToRead}...`, p, totalPages);
+          }
+          if ((totalLen >= 20000 && p >= 5) || totalLen >= 45000) break;
+          if (p % 3 === 0) {
             await new Promise<void>((resolve) => setImmediate(resolve));
           }
         }
 
-        embeddedText = pageTexts.join('\n').slice(0, 120000);
-        embeddedFrontText = pageTexts.slice(0, 4).join('\n').slice(0, 6000);
+        pagesToRead = actualPagesRead;
+        embeddedText = pageTexts.join('\n').slice(0, 60000);
+        embeddedFrontText = pageTexts.slice(0, 4).join('\n').slice(0, 4000);
       } catch {
         // Fall through to OCR check if PDF had recoverable images
       } finally {
@@ -1074,17 +1090,27 @@ export class LocalAiKnowledgeEngine {
       const meaningfulEmbeddedLetters = (embeddedText.match(/[\p{L}]/gu) || []).length;
       const charsPerPage = pagesToRead > 0 ? meaningfulEmbeddedLetters / pagesToRead : 0;
 
-      // Trigger high-accuracy local OCR when PDF has sparse/no embedded text (scanned images or vector calligraphy)
+      // Trigger fast local OCR when PDF has sparse/no embedded text (scanned images or vector calligraphy)
       if (meaningfulEmbeddedLetters < 240 || (pagesToRead >= 3 && charsPerPage < 35)) {
-        const maxOcrPages = totalPages > 0 && totalPages <= 14 ? totalPages : 12;
+        const maxOcrPages = totalPages > 0 && totalPages <= 4 ? totalPages : 4;
+        onProgress?.(35, `مستند مصوّر — جاري بدء الرؤية البصرية OCR (صفحة 1/${maxOcrPages})...`, 0, totalPages);
         const ocr = await extractPdfPagesWithOcr({
           filePath,
           maxOcrPages,
+          onProgress: (done, target, pdfTotal) => {
+            const pct = 36 + Math.round((done / Math.max(target, 1)) * 42);
+            onProgress?.(
+              pct,
+              `مسح ضوئي بالرؤية البصرية OCR (صفحة ${done}/${target})...`,
+              done,
+              pdfTotal || totalPages
+            );
+          },
         });
 
         if (ocr.text.trim().length > 0) {
           const mergedText = embeddedText.trim()
-            ? `${ocr.text}\n${embeddedText}`.slice(0, 120000)
+            ? `${ocr.text}\n${embeddedText}`.slice(0, 60000)
             : ocr.text;
           const mergedFront = ocr.firstPagesText.trim() || embeddedFrontText;
           return {

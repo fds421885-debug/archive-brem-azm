@@ -6,6 +6,16 @@ import type { AiFileRecordInput, LocalAiKnowledgeEngine } from './localAi.ts';
 export type AnalysisStatus = 'queued' | 'downloading' | 'analyzing' | 'completed' | 'failed';
 export type AnalysisEngine = 'local' | 'github_actions';
 
+export interface QueuedAnalysisFileInput {
+  fileId: string;
+  driveFileId: string;
+  fileName: string;
+  folderName: string;
+  mimeType: string;
+  sizeBytes: number;
+  sha256: string;
+}
+
 export interface LiveTaskRecord {
   fileId: string;
   driveFileId: string;
@@ -54,16 +64,28 @@ export interface GitHubWorkflowRunInfo {
   batchLabel?: string;
 }
 
-const FREE_TIER_BATCH_SIZE = 4; // Optimal small batch per GitHub Actions run on free plan
-const TASK_TTL_MS = 10 * 60 * 1000;
+const FREE_TIER_BATCH_SIZE = 1; // Strictly 1 file at a time (sequential: finish #1, then start #2)
+const TASK_TTL_MS = 45 * 1000;
+const REMOTE_STALL_TIMEOUT_MS = 3 * 60 * 1000;
+
+interface PendingQueueItem {
+  file: QueuedAnalysisFileInput;
+  accessToken?: string;
+  preferGitHubActions: boolean;
+  appBaseUrl: string;
+}
 
 export class AnalysisQueueManager {
   private tasks = new Map<string, LiveTaskRecord>();
-  private localQueue: Array<{ task: LiveTaskRecord; accessToken?: string }> = [];
-  private isProcessingLocal = false;
+  private pendingQueue: PendingQueueItem[] = [];
+  private activeTaskId: string | null = null;
+  private isPumping = false;
+  private remoteWatchdog: { fileId: string; timer: ReturnType<typeof setTimeout>; accessToken?: string } | null = null;
+
   private blobsDir: string;
   private localAiEngine: LocalAiKnowledgeEngine;
   private allFilesRef: () => AiFileRecordInput[];
+  private onTaskCompleted?: (task: LiveTaskRecord) => void;
   private callbackSecret: string;
 
   // Ephemeral in-memory GitHub config (never saved to disk if entered at runtime)
@@ -81,10 +103,12 @@ export class AnalysisQueueManager {
     blobsDir: string;
     localAiEngine: LocalAiKnowledgeEngine;
     getAllFiles: () => AiFileRecordInput[];
+    onTaskCompleted?: (task: LiveTaskRecord) => void;
   }) {
     this.blobsDir = params.blobsDir;
     this.localAiEngine = params.localAiEngine;
     this.allFilesRef = params.getAllFiles;
+    this.onTaskCompleted = params.onTaskCompleted;
     this.callbackSecret =
       process.env.WORKER_CALLBACK_SECRET?.trim() || crypto.randomBytes(32).toString('hex');
 
@@ -139,6 +163,14 @@ export class AnalysisQueueManager {
     };
   }
 
+  public getQueuedRemainingCount(): number {
+    return this.pendingQueue.length;
+  }
+
+  public hasPendingOrActiveWork(): boolean {
+    return Boolean(this.activeTaskId) || this.pendingQueue.length > 0;
+  }
+
   public signWorkerToken(subject: string, ttlSeconds = 3600): string {
     const exp = Math.floor(Date.now() / 1000) + ttlSeconds;
     const payload = `${subject}.${exp}`;
@@ -185,24 +217,21 @@ export class AnalysisQueueManager {
 
   public removeTask(fileId: string): void {
     this.tasks.delete(fileId);
-    this.localQueue = this.localQueue.filter((q) => q.task.fileId !== fileId);
+    this.pendingQueue = this.pendingQueue.filter((q) => q.file.fileId !== fileId);
+    if (this.activeTaskId === fileId) {
+      this.clearRemoteWatchdog(fileId);
+      this.activeTaskId = null;
+      void this.pumpSequentialQueue();
+    }
   }
 
   public async enqueueFiles(params: {
-    files: Array<{
-      fileId: string;
-      driveFileId: string;
-      fileName: string;
-      folderName: string;
-      mimeType: string;
-      sizeBytes: number;
-      sha256: string;
-    }>;
+    files: QueuedAnalysisFileInput[];
     accessToken?: string;
     preferGitHubActions?: boolean;
     appBaseUrl?: string;
   }): Promise<{ engine: AnalysisEngine; queuedCount: number; dispatchedBatches: number }> {
-    const { files, accessToken, preferGitHubActions, appBaseUrl } = params;
+    const { files, accessToken, preferGitHubActions = true, appBaseUrl = '' } = params;
     if (files.length === 0) {
       return { engine: 'local', queuedCount: 0, dispatchedBatches: 0 };
     }
@@ -213,96 +242,164 @@ export class AnalysisQueueManager {
       Boolean(appBaseUrl || this.runtimeGitHub.publicAppUrl);
 
     const effectiveEngine: AnalysisEngine = useGitHub ? 'github_actions' : 'local';
-    const newlyQueued: LiveTaskRecord[] = [];
+    const now = Date.now();
+    let addedCount = 0;
 
     for (const f of files) {
+      if (this.activeTaskId === f.fileId) continue;
+      if (this.pendingQueue.some((q) => q.file.fileId === f.fileId)) continue;
+
       const existing = this.tasks.get(f.fileId);
-      if (existing && (existing.status === 'queued' || existing.status === 'downloading' || existing.status === 'analyzing')) {
+      if (
+        existing &&
+        (existing.status === 'queued' ||
+          existing.status === 'downloading' ||
+          existing.status === 'analyzing')
+      ) {
+        continue;
+      }
+      // Avoid redundant immediate re-queue within 20s of completion
+      if (existing && existing.status === 'completed' && existing.completedAt && now - existing.completedAt < 20000) {
         continue;
       }
 
-      const task: LiveTaskRecord = {
-        fileId: f.fileId,
-        driveFileId: f.driveFileId,
-        fileName: f.fileName,
-        folderName: f.folderName,
-        mimeType: f.mimeType,
-        sizeBytes: f.sizeBytes,
-        sha256: f.sha256,
-        status: 'queued',
-        progress: 4,
-        stage:
-          effectiveEngine === 'github_actions'
-            ? 'في قائمة الإرسال إلى GitHub Actions...'
-            : 'في قائمة القراءة والتلخيص المحلي...',
-        pagesRead: 0,
-        totalPages: 0,
-        engine: effectiveEngine,
-        startedAt: Date.now(),
-        updatedAt: Date.now(),
-      };
-      this.tasks.set(f.fileId, task);
-      newlyQueued.push(task);
+      this.pendingQueue.push({
+        file: f,
+        accessToken,
+        preferGitHubActions,
+        appBaseUrl,
+      });
+      addedCount += 1;
     }
 
-    if (newlyQueued.length === 0) {
-      return { engine: effectiveEngine, queuedCount: 0, dispatchedBatches: 0 };
+    if (addedCount > 0) {
+      this.pumpSequentialQueue();
     }
 
+    return {
+      engine: effectiveEngine,
+      queuedCount: addedCount,
+      dispatchedBatches: addedCount > 0 && useGitHub ? 1 : 0,
+    };
+  }
+
+  private clearRemoteWatchdog(fileId?: string): void {
+    if (!this.remoteWatchdog) return;
+    if (fileId && this.remoteWatchdog.fileId !== fileId) return;
+    clearTimeout(this.remoteWatchdog.timer);
+    this.remoteWatchdog = null;
+  }
+
+  private armRemoteWatchdog(task: LiveTaskRecord, accessToken?: string): void {
+    this.clearRemoteWatchdog();
+    const fileId = task.fileId;
+    const timer = setTimeout(() => {
+      if (this.activeTaskId !== fileId) return;
+      const current = this.tasks.get(fileId);
+      if (!current || current.status === 'completed' || current.status === 'failed') return;
+      console.warn(`GitHub Actions timed out for ${current.fileName}; falling back to fast local analysis.`);
+      current.engine = 'local';
+      current.stage = 'استكمال سريع عبر المحلل المحلي...';
+      current.updatedAt = Date.now();
+      void this.finishItemLocally(current, accessToken);
+    }, REMOTE_STALL_TIMEOUT_MS);
+
+    if (typeof timer.unref === 'function') {
+      timer.unref();
+    }
+    this.remoteWatchdog = { fileId, timer, accessToken };
+  }
+
+  private pumpSequentialQueue(): void {
+    if (this.isPumping || this.activeTaskId || this.pendingQueue.length === 0) {
+      return;
+    }
+
+    const head = this.pendingQueue.shift();
+    if (!head) return;
+
+    this.isPumping = true;
+    const useGitHub =
+      Boolean(head.preferGitHubActions !== false) &&
+      this.isGitHubConfigured() &&
+      Boolean(head.appBaseUrl || this.runtimeGitHub.publicAppUrl);
+
+    const task: LiveTaskRecord = {
+      fileId: head.file.fileId,
+      driveFileId: head.file.driveFileId,
+      fileName: head.file.fileName,
+      folderName: head.file.folderName,
+      mimeType: head.file.mimeType,
+      sizeBytes: head.file.sizeBytes,
+      sha256: head.file.sha256,
+      status: 'downloading',
+      progress: 8,
+      stage: useGitHub
+        ? 'جاري تجهيز الملف للإرسال إلى GitHub Actions...'
+        : 'جاري جلب الملف من Google Drive...',
+      pagesRead: 0,
+      totalPages: 0,
+      engine: useGitHub ? 'github_actions' : 'local',
+      startedAt: Date.now(),
+      updatedAt: Date.now(),
+    };
+
+    this.tasks.set(task.fileId, task);
+    this.activeTaskId = task.fileId;
+    this.isPumping = false;
+
+    void this.executeSingleItem(head, task, useGitHub);
+  }
+
+  private async executeSingleItem(
+    item: PendingQueueItem,
+    task: LiveTaskRecord,
+    useGitHub: boolean
+  ): Promise<void> {
     if (useGitHub) {
-      const baseUrl = (this.runtimeGitHub.publicAppUrl || appBaseUrl || '').replace(/\/$/, '');
+      const baseUrl = (this.runtimeGitHub.publicAppUrl || item.appBaseUrl || '').replace(/\/$/, '');
       try {
-        // Pre-cache files if private token is available so GitHub Actions can download via signed ticket
-        const batches: LiveTaskRecord[][] = [];
-        for (let i = 0; i < newlyQueued.length; i += FREE_TIER_BATCH_SIZE) {
-          batches.push(newlyQueued.slice(i, i + FREE_TIER_BATCH_SIZE));
+        if (item.accessToken && isValidDriveId(task.driveFileId)) {
+          await downloadDriveFileToCache({
+            driveFileId: task.driveFileId,
+            mimeType: task.mimeType,
+            blobsDir: this.blobsDir,
+            accessToken: item.accessToken,
+          }).catch(() => null);
         }
 
-        let dispatched = 0;
-        for (let bIdx = 0; bIdx < batches.length; bIdx++) {
-          const batch = batches[bIdx];
-          for (const task of batch) {
-            task.status = 'downloading';
-            task.progress = 14;
-            task.stage = `تجهيز دفعة GitHub Actions (${bIdx + 1}/${batches.length})...`;
-            task.updatedAt = Date.now();
-            if (accessToken && isValidDriveId(task.driveFileId)) {
-              await downloadDriveFileToCache({
-                driveFileId: task.driveFileId,
-                mimeType: task.mimeType,
-                blobsDir: this.blobsDir,
-                accessToken,
-              }).catch(() => null);
-            }
-          }
+        const totalQueueEstimate = 1 + this.pendingQueue.length;
+        await this.dispatchGitHubBatch([task], baseUrl, 1, totalQueueEstimate);
 
-          await this.dispatchGitHubBatch(batch, baseUrl, bIdx + 1, batches.length);
-          dispatched += 1;
-
-          for (const task of batch) {
-            task.status = 'analyzing';
-            task.progress = 26;
-            task.stage = 'قيد التحليل والتلخيص داخل GitHub Actions...';
-            task.updatedAt = Date.now();
-          }
-        }
-
+        if (this.activeTaskId !== task.fileId) return;
+        task.status = 'analyzing';
+        task.progress = 24;
+        task.stage = 'قيد القراءة والتلخيص داخل GitHub Actions...';
+        task.updatedAt = Date.now();
+        this.armRemoteWatchdog(task, item.accessToken);
         void this.refreshGitHubRuns();
-        return { engine: 'github_actions', queuedCount: newlyQueued.length, dispatchedBatches: dispatched };
+        return;
       } catch (err) {
-        console.warn('GitHub Actions dispatch failed, falling back seamlessly to local analyzer:', err);
-        for (const task of newlyQueued) {
-          task.engine = 'local';
-          task.stage = 'تم التحويل للمحلل المحلي السريع...';
-        }
+        console.warn('GitHub Actions single-file dispatch failed, running locally:', err);
+        task.engine = 'local';
+        task.stage = 'جاري التحليل المحلي السريع...';
+        task.updatedAt = Date.now();
       }
     }
 
-    for (const task of newlyQueued) {
-      this.localQueue.push({ task, accessToken });
+    await this.finishItemLocally(task, item.accessToken);
+  }
+
+  private async finishItemLocally(task: LiveTaskRecord, accessToken?: string): Promise<void> {
+    try {
+      await this.runLocalAnalysis(task, accessToken);
+    } finally {
+      this.clearRemoteWatchdog(task.fileId);
+      if (this.activeTaskId === task.fileId) {
+        this.activeTaskId = null;
+      }
+      this.pumpSequentialQueue();
     }
-    void this.pumpLocalQueue();
-    return { engine: 'local', queuedCount: newlyQueued.length, dispatchedBatches: 0 };
   }
 
   private async dispatchGitHubBatch(
@@ -338,7 +435,7 @@ export class AnalysisQueueManager {
           callback_url: `${baseUrl}/api/github/callback`,
           progress_url: `${baseUrl}/api/github/progress`,
           callback_token: callbackToken,
-          batch_label: `batch-${batchNumber}-of-${totalBatches}`,
+          batch_label: `file-${batchNumber}-of-${totalBatches}`,
         },
       }),
     });
@@ -405,6 +502,9 @@ export class AnalysisQueueManager {
     if (typeof payload.pagesRead === 'number') task.pagesRead = payload.pagesRead;
     if (typeof payload.totalPages === 'number') task.totalPages = payload.totalPages;
     task.updatedAt = Date.now();
+    if (this.remoteWatchdog && this.remoteWatchdog.fileId === task.fileId) {
+      this.armRemoteWatchdog(task, this.remoteWatchdog.accessToken);
+    }
   }
 
   public handleWorkerCompletion(payload: {
@@ -479,110 +579,108 @@ export class AnalysisQueueManager {
         pagesRead: payload.pagesRead || 1,
         folderComparison: saved?.folderComparison || '',
       };
-      return task;
+
+      this.onTaskCompleted?.(task);
     }
-    return null;
+
+    this.clearRemoteWatchdog(payload.fileId);
+    if (this.activeTaskId === payload.fileId) {
+      this.activeTaskId = null;
+      this.pumpSequentialQueue();
+    }
+
+    return task || null;
   }
 
-  private async pumpLocalQueue(): Promise<void> {
-    if (this.isProcessingLocal) return;
-    this.isProcessingLocal = true;
-
+  private async runLocalAnalysis(task: LiveTaskRecord, accessToken?: string): Promise<void> {
     try {
-      while (this.localQueue.length > 0) {
-        const next = this.localQueue.shift()!;
-        const { task, accessToken } = next;
+      task.status = 'downloading';
+      task.progress = 14;
+      task.stage = 'جاري جلب الملف من Google Drive...';
+      task.updatedAt = Date.now();
 
-        try {
-          task.status = 'downloading';
-          task.progress = 15;
-          task.stage = 'جاري جلب الملف من Google Drive...';
-          task.updatedAt = Date.now();
-
-          let filePath: string | null = null;
-          if (isValidDriveId(task.driveFileId)) {
-            const existingCache = getDriveBlobCachePath(this.blobsDir, task.driveFileId);
-            if (fs.existsSync(existingCache) && fs.statSync(existingCache).size > 0) {
-              filePath = existingCache;
-            } else {
-              filePath = await downloadDriveFileToCache({
-                driveFileId: task.driveFileId,
-                mimeType: task.mimeType,
-                blobsDir: this.blobsDir,
-                accessToken,
-              });
-            }
-          }
-
-          if (!filePath || !fs.existsSync(filePath)) {
-            task.status = 'failed';
-            task.progress = 0;
-            task.stage = 'تعذر تنزيل الملف من Google Drive';
-            task.errorMessage = 'تعذر تنزيل الملف للتحليل. تأكد من صلاحية الوصول للملف.';
-            task.completedAt = Date.now();
-            task.updatedAt = Date.now();
-            continue;
-          }
-
-          task.status = 'analyzing';
-          task.progress = 30;
-          task.stage = 'جاري قراءة الصفحات وتحليل المحتوى...';
-          task.updatedAt = Date.now();
-
-          const allFiles = this.allFilesRef();
-          const fileInput: AiFileRecordInput = allFiles.find((f) => f.id === task.fileId) || {
-            id: task.fileId,
-            originalName: task.fileName,
-            finalName: task.fileName,
-            folderName: task.folderName,
-            sizeBytes: task.sizeBytes,
+      let filePath: string | null = null;
+      if (isValidDriveId(task.driveFileId)) {
+        const existingCache = getDriveBlobCachePath(this.blobsDir, task.driveFileId);
+        if (fs.existsSync(existingCache) && fs.statSync(existingCache).size > 0) {
+          filePath = existingCache;
+        } else {
+          filePath = await downloadDriveFileToCache({
+            driveFileId: task.driveFileId,
             mimeType: task.mimeType,
-            sha256: task.sha256 || task.fileId,
-            summary: '',
-            classificationReason: '',
-          };
-
-          const knowledge = await this.localAiEngine.analyzeFileAtPath({
-            file: fileInput,
-            filePath,
-            allFiles: allFiles.length > 0 ? allFiles : [fileInput],
-            onProgress: (prog, stage, pagesRead, totalPages) => {
-              task.progress = Math.min(99, prog);
-              task.stage = stage;
-              if (pagesRead > 0) task.pagesRead = pagesRead;
-              if (totalPages > 0) task.totalPages = totalPages;
-              task.updatedAt = Date.now();
-            },
+            blobsDir: this.blobsDir,
+            accessToken,
           });
-
-          task.status = 'completed';
-          task.progress = 100;
-          task.stage = 'تم الفهم والتلخيص والحفظ بنجاح ✓';
-          task.pagesRead = knowledge.pagesRead;
-          task.totalPages = knowledge.pageCount;
-          task.completedAt = Date.now();
-          task.updatedAt = Date.now();
-          task.result = {
-            summary: knowledge.aiSummary,
-            aiSummary: knowledge.aiSummary,
-            extractedTitle: knowledge.extractedTitle,
-            keyIdeas: knowledge.keyIdeas,
-            keywords: knowledge.keywords,
-            searchableExcerpt: knowledge.searchableExcerpt,
-            pageCount: knowledge.pageCount,
-            pagesRead: knowledge.pagesRead,
-            folderComparison: knowledge.folderComparison,
-          };
-        } catch (err) {
-          task.status = 'failed';
-          task.stage = 'تعذر إكمال التحليل';
-          task.errorMessage = err instanceof Error ? err.message : 'خطأ غير متوقع';
-          task.completedAt = Date.now();
-          task.updatedAt = Date.now();
         }
       }
-    } finally {
-      this.isProcessingLocal = false;
+
+      if (!filePath || !fs.existsSync(filePath)) {
+        task.status = 'failed';
+        task.progress = 0;
+        task.stage = 'تعذر تنزيل الملف من Google Drive';
+        task.errorMessage = 'تعذر تنزيل الملف للتحليل. تأكد من صلاحية الوصول للملف.';
+        task.completedAt = Date.now();
+        task.updatedAt = Date.now();
+        return;
+      }
+
+      task.status = 'analyzing';
+      task.progress = 26;
+      task.stage = 'جاري قراءة الصفحات وتحليل المحتوى...';
+      task.updatedAt = Date.now();
+
+      const allFiles = this.allFilesRef();
+      const fileInput: AiFileRecordInput = allFiles.find((f) => f.id === task.fileId) || {
+        id: task.fileId,
+        originalName: task.fileName,
+        finalName: task.fileName,
+        folderName: task.folderName,
+        sizeBytes: task.sizeBytes,
+        mimeType: task.mimeType,
+        sha256: task.sha256 || task.fileId,
+        summary: '',
+        classificationReason: '',
+      };
+
+      const knowledge = await this.localAiEngine.analyzeFileAtPath({
+        file: fileInput,
+        filePath,
+        allFiles: allFiles.length > 0 ? allFiles : [fileInput],
+        onProgress: (prog, stage, pagesRead, totalPages) => {
+          task.progress = Math.min(99, Math.max(task.progress, prog));
+          task.stage = stage;
+          if (pagesRead > 0) task.pagesRead = pagesRead;
+          if (totalPages > 0) task.totalPages = totalPages;
+          task.updatedAt = Date.now();
+        },
+      });
+
+      task.status = 'completed';
+      task.progress = 100;
+      task.stage = 'تم الفهم والتلخيص والحفظ بنجاح ✓';
+      task.pagesRead = knowledge.pagesRead;
+      task.totalPages = knowledge.pageCount;
+      task.completedAt = Date.now();
+      task.updatedAt = Date.now();
+      task.result = {
+        summary: knowledge.aiSummary,
+        aiSummary: knowledge.aiSummary,
+        extractedTitle: knowledge.extractedTitle,
+        keyIdeas: knowledge.keyIdeas,
+        keywords: knowledge.keywords,
+        searchableExcerpt: knowledge.searchableExcerpt,
+        pageCount: knowledge.pageCount,
+        pagesRead: knowledge.pagesRead,
+        folderComparison: knowledge.folderComparison,
+      };
+
+      this.onTaskCompleted?.(task);
+    } catch (err) {
+      task.status = 'failed';
+      task.stage = 'تعذر إكمال التحليل';
+      task.errorMessage = err instanceof Error ? err.message : 'خطأ غير متوقع';
+      task.completedAt = Date.now();
+      task.updatedAt = Date.now();
     }
   }
 }
